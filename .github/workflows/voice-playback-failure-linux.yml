@@ -1,0 +1,55 @@
+name: Voice playback failure regression
+on:
+  push:
+    branches: [ci-voice-playback-failure]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    timeout-minutes: 120
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git python3 curl ca-certificates build-essential pkg-config libasound2-dev libssl-dev clang-18 lld-18 llvm-18 cmake ninja-build zstd unzip meson nasm gperf make perl libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Public engine sources
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine
+      - name: Stage and build real engine
+        shell: bash
+        run: |
+          python3 -B tools/engine/stage.py "$PWD/.engine"
+          echo "TELEGRAM_ENGINE=$PWD/.engine" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PWD/.engine/native/target/release" >> "$GITHUB_ENV"
+          cd .engine
+          cargo build --release --manifest-path native/Cargo.toml
+      - name: Run only the corrupt voice regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$TELEGRAM_ENGINE/Package.swift"
+          swift test --package-path packages/TelegramMedia --scratch-path .build/voice-playback-failure \
+            --filter DirectPlaybackTests.testAnEmptyVoiceMessageDoesNotBlockTheQueueOrRepeat \
+            --xunit-output "$PWD/voice-regression.xml" 2>&1 | tee voice-regression.log
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("voice-regression.xml").getroot()
+          name = "testAnEmptyVoiceMessageDoesNotBlockTheQueueOrRepeat"
+          matches = [case for case in root.iter("testcase") if name in case.get("name", "")]
+          assert matches, "The selected XCTest did not execute"
+          assert all(case.find("failure") is None and case.find("error") is None and case.find("skipped") is None for case in matches), "Selected XCTest failed or skipped"
+          print(f"Confirmed {len(matches)} selected XCTest result(s)")
+          PY
