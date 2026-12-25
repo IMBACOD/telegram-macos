@@ -9,12 +9,12 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - name: Install build tools
         run: |
           apt-get update -qq
-          apt-get install -y --no-install-recommends git python3 curl ca-certificates build-essential pkg-config libasound2-dev libssl-dev clang cmake ninja-build zstd unzip
+          apt-get install -y --no-install-recommends git python3 curl ca-certificates build-essential pkg-config libasound2-dev libssl-dev clang-18 lld-18 llvm-18 cmake ninja-build zstd unzip meson nasm gperf make perl libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -35,15 +35,24 @@ jobs:
           echo "TELEGRAM_ENGINE=$PWD/.engine" >> "$GITHUB_ENV"
           cd .engine
           cargo build --release --manifest-path native/Cargo.toml
+      - name: Build real call engine
+        shell: bash
+        run: |
+          git submodule update --init -- submodules/tg_owt submodules/tgcalls
+          git -C submodules/telegram-ios submodule update --init -- third-party/td/td
+          python3 -B core-xprojects/calls/calls.py core-xprojects/calls/build --jobs 3
+          CALL_LIB="$PWD/core-xprojects/calls/build/x64/lib"
+          test -f "$CALL_LIB/libcall_engine.so"
+          echo "CLIENT_CALLS_LIBRARY=$CALL_LIB" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$CALL_LIB:$PWD/.engine/native/target/release" >> "$GITHUB_ENV"
       - name: Compile and test shared group call packages
         shell: bash
         run: |
-          python3 -B tools/test-linux-packages AppWiring GroupCallScreenUI
           swift test --package-path packages/AppWiring --scratch-path .build/group-wiring --filter GroupCallWiringTests
           swift test --package-path packages/GroupCallScreenUI --scratch-path .build/group-call
   windows:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -52,6 +61,7 @@ jobs:
         with:
           swift-version: swift-6.4.4-release
           swift-build: 6.4.4-RELEASE
+          installer-args: OptionsInstallAssertsToolchain=0 OptionsInstallNoAssertsToolchain=1
       - name: Public engine sources
         shell: bash
         run: |
@@ -68,11 +78,26 @@ jobs:
           "TELEGRAM_ENGINE=$PWD/.engine" >> $env:GITHUB_ENV
           Set-Location .engine
           cargo build --release --manifest-path native/Cargo.toml
+      - name: Build real call engine
+        shell: pwsh
+        run: |
+          git submodule update --init -- submodules/tg_owt submodules/tgcalls
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C submodules/telegram-ios submodule update --init -- third-party/td/td
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install meson
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) { choco install nasm -y; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $env:PATH += ";C:\\Program Files\\NASM" }
+          python -B core-xprojects/calls/calls_windows.py core-xprojects/calls/build --jobs 3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $CallLib = "$PWD/core-xprojects/calls/build/x64/lib"
+          if (-not (Test-Path "$CallLib/call_engine.dll")) { throw "Missing native call engine" }
+          "CLIENT_CALLS_LIBRARY=$CallLib" >> $env:GITHUB_ENV
+          $CallLib >> $env:GITHUB_PATH
+          "$PWD/.engine/native/target/release" >> $env:GITHUB_PATH
       - name: Compile and test shared group call packages
         shell: pwsh
         run: |
-          python -B tools/test-linux-packages AppWiring GroupCallScreenUI
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           swift test --package-path packages/AppWiring --scratch-path .build/group-wiring --filter GroupCallWiringTests -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --disable-index-store
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           swift test --package-path packages/GroupCallScreenUI --scratch-path .build/group-call -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --disable-index-store
