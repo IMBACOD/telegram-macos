@@ -1,15 +1,9 @@
 import CallsUI
 import GroupCallScreenUI
 import InAppSettings
-import InputTextView
-import InputView
 import PlatformServices
 import SwiftSignalKit
 import TelegramCallsCore
-
-extension LoomRichInputControl: @retroactive GroupCallRichInput {
-    public func insertRichText(_ text: Updated_ChatTextInputState) { insert(text) }
-}
 
 extension DesktopCapturerWindow: @retroactive GroupCallDesktopCapturerPicker {
     public func orderFrontPicker() { orderFront(nil) }
@@ -51,5 +45,4 @@ public func configureGroupCallScreenUIHooks(
     }
     hooks.isCallActionBlockedByPasscodeLock = callActionBlockedByPasscodeLock
     hooks.presentDesktopCapturerWindow = presentDesktopCapturerWindow
-    hooks.findRichInput = LoomRichInputControl.find
 }

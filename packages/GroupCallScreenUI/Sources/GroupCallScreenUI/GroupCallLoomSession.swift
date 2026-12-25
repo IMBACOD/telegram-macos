@@ -5,6 +5,7 @@ import Foundation
 import InAppSettings
 import InlineStickerLayer
 import InputDataUI
+import InputTextView
 import InputView
 import Strings
 import LoomCore
@@ -480,7 +481,7 @@ public final class GroupCallLoomSession: GroupCallRoom, LoomScreenLibrary {
         for (command, reason) in formatShortcuts {
             window.set(shortcut: command, with: self, priority: .modal) { [weak self, weak window] _ in
                 guard let self, let window, self.isComposerOpen, let view = self.originView,
-                      let input = GroupCallScreenUIHooks.shared.findRichInput(view, "message-input"),
+                      let input = LoomRichInputControl.find(in: view, id: "message-input"),
                       window.focusTarget === input.focusTarget else { return .rejected }
                 input.applyTransform(reason)
                 return .invoked
@@ -641,14 +642,14 @@ public final class GroupCallLoomSession: GroupCallRoom, LoomScreenLibrary {
 
     func openMessageEmoji() {
         guard let view = originView,
-              let input = GroupCallScreenUIHooks.shared.findRichInput(view, "message-input") else { return }
+              let input = LoomRichInputControl.find(in: view, id: "message-input") else { return }
         if messageEmojiPicker == nil {
             guard let controller = LoomScreens.controller("entertainment.emojies", context: data.call.accountContext, state: ["input": true],
                 native: ["presentation": TelegramThemeHooks.shared.darkAppearance()]) as? LoomScreenController else { return }
             controller.onResult = { [weak input, weak controller] value in
                 if case let .record(record) = value, let file = controller?.stickerFiles.file(record["file"]?.text ?? "") {
-                    input?.insertRichText(.animated(file, text: (file.customEmojiText ?? file.stickerText ?? clown).fixed))
-                } else if let text = value.asString { input?.insertRichText(Updated_ChatTextInputState(string: text)) }
+                    input?.insert(.animated(file, text: (file.customEmojiText ?? file.stickerText ?? clown).fixed))
+                } else if let text = value.asString { input?.insert(Updated_ChatTextInputState(string: text)) }
             }
             messageEmojiPicker = controller
         }

@@ -1,5 +1,6 @@
 import AppWiring
 import GroupCallScreenUI
+import InputTextView
 import LoomUI
 import SwiftSignalKit
 import XCTest
@@ -19,6 +20,6 @@ final class GroupCallWiringTests: XCTestCase {
         configureGroupCallScreenUIHooks(&hooks)
         XCTAssertNotNil(hooks.callRoom)
         XCTAssertNotNil(hooks.settingsSession)
-        XCTAssertNil(hooks.findRichInput(LoomHostView(frame: .zero), "missing"))
+        XCTAssertNil(LoomRichInputControl.find(in: LoomHostView(frame: .zero), id: "message-input"))
     }
 }
