@@ -1,6 +1,7 @@
 import AppWiring
 import FeatureNavigation
 import GroupCallScreenUI
+import InputTextView
 import LoomUI
 import PollResultsUI
 import XCTest
@@ -12,7 +13,7 @@ final class PageWiringTests: XCTestCase {
         XCTAssertNil(PollResultsHooks.shared.agentRewrite)
         XCTAssertNotNil(GroupCallScreenUIHooks.shared.callRoom)
         XCTAssertNotNil(GroupCallScreenUIHooks.shared.settingsSession)
-        XCTAssertNil(GroupCallScreenUIHooks.shared.findRichInput(LoomHostView(frame: .zero), "missing"))
+        XCTAssertNil(LoomRichInputControl.find(in: LoomHostView(frame: .zero), id: "message-input"))
         XCTAssertFalse(FeatureNavigationHooks.shared.hasFeatureModal(.previewSender, nil))
     }
 }

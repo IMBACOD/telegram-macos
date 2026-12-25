@@ -24,6 +24,7 @@ let deps: [(String, String)] = [
     ("CallVideoLayer", "../CallVideoLayer"),
     ("OnDeviceSpeech", "../OnDeviceSpeech"),
     ("InputDataUI", "../InputDataUI"),
+    ("InputTextView", "../InputTextView"),
     ("FeatureNavigation", "../FeatureNavigation"),
 ]
 

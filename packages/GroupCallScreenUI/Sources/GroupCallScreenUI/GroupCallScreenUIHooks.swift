@@ -9,7 +9,6 @@ import LottiePlayer
 import TelegramContext
 import TelegramTheme
 import InputDataUI
-import InputView
 import LoomUI
 import TelegramUtils
 
@@ -19,12 +18,6 @@ public extension AppAction where Input == Void, Output == Bool {
 
 public extension AppAction where Input == (PeerId, (StickerPackItem, CGRect?) -> Void, (() -> Void)?, TelegramPresentationTheme, String, PlatformWindow?, StickerFrameSource), Output == Void {
     static var groupCallShowReactionsWindow: Self { .init("groupCall.showReactionsWindow") }
-}
-
-public protocol GroupCallRichInput: AnyObject {
-    var focusTarget: LoomFocusTarget? { get }
-    func applyTransform(_ reason: InputViewTransformReason)
-    func insertRichText(_ text: Updated_ChatTextInputState)
 }
 
 public protocol GroupCallDesktopCapturerPicker: AnyObject {
@@ -49,7 +42,6 @@ public struct GroupCallScreenUIHooks {
     public var selectGroupCallJoiner: (any AccountContextProtocol, PeerId, @escaping (PeerId, Date?, Bool) -> Void, Bool) -> Void = { _, _, _, _ in }
     public var isCallActionBlockedByPasscodeLock: (PlatformWindow) -> Bool = { _ in true }
     public var presentDesktopCapturerWindow: (VideoSourceMacMode, @escaping (DesktopCaptureSelection, Bool) -> Void, DevicesContext, Bool, (any AccountContextProtocol)?) -> (any GroupCallDesktopCapturerPicker)? = { _, _, _, _, _ in nil }
-    public var findRichInput: (LoomHost, String) -> (any GroupCallRichInput)? = { _, _ in nil }
 
     public init() {}
 
