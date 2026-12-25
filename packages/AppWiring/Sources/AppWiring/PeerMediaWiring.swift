@@ -1,7 +1,9 @@
 import ChatCore
+import DataUsageUI
 import EntertainmentUI
 import FeatureNavigation
 import Foundation
+import HTMLBubbles
 import InputDataUI
 import MediaRecorder
 import NewsUI
@@ -30,6 +32,7 @@ public enum AppHooks {
         stars.premiumValueIsBusiness = { $0.isBusiness }
         StarsHooks.install(stars)
         AppActions.register(.chatInterfaceNewsFeedEnabled) { context, _ in newsFeedEnabled(context: context) }
+        AppActions.register(.dataUsageClearWidgetStorage) { HTMLWidgetStorage.shared.removeAll(basePath: $0.account.basePath, peerId: $1) }
     }
 }
 

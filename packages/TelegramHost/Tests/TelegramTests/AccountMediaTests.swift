@@ -10,6 +10,7 @@ import MediaRecorder
 import PlatformServices
 import Postbox
 import SwiftSignalKit
+import TelegramContext
 import TelegramCore
 import TelegramHelpers
 import TelegramMedia
@@ -435,6 +436,41 @@ final class AccountMediaTests: XCTestCase {
         XCTAssertTrue(hooks.currentModal() === second)
         XCTAssertFalse(first === second)
         XCTAssertNil(values["sendRecorded"])
+    }
+
+    func testTheStartClearsWidgetStorageForTheRequestedPeerAndAccount() throws {
+        StartTheme.install { .standart }
+        let environment = LoomUIEnvironment { LoomUIContext(theme: .light, localize: { $0 }) }
+        let context = StartContext(Self.account, shared: Self.shared, window: PortableWindow(size: CGSize(width: 800, height: 600)), environment: environment)
+        let action = AppAction<PeerId?, Void>("dataUsage.clearWidgetStorage")
+        AppActions.unregister(action)
+        defer { AppActions.unregister(action) }
+        XCTAssertFalse(AppActions.isRegistered(action))
+        AppHooks.install()
+        XCTAssertTrue(AppActions.isRegistered(action))
+
+        let storage = URL(fileURLWithPath: context.account.basePath).appendingPathComponent("widget-storage")
+        guard storage.standardizedFileURL.path.hasPrefix(Self.folder.standardizedFileURL.path + "/") else { return XCTFail("Expected disposable account storage") }
+        let unrelated = Self.folder.appendingPathComponent("other-account-" + UUID().uuidString).appendingPathComponent("widget-storage")
+        let peer = Self.friend
+        let first = storage.appendingPathComponent("\(peer.toInt64())_0_1.json")
+        let profile = storage.appendingPathComponent("\(peer.toInt64())_profile.json")
+        let second = storage.appendingPathComponent("\(context.peerId.toInt64())_0_1.json")
+        let otherAccount = unrelated.appendingPathComponent(first.lastPathComponent)
+        let value = Data("{\"value\":\"saved\"}".utf8)
+        for file in [first, profile, second, otherAccount] {
+            try Self.files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try value.write(to: file)
+        }
+
+        XCTAssertNotNil(AppActions.perform(action, context, peer))
+        XCTAssertTrue(Self.wait(5) { !Self.files.fileExists(atPath: first.path) && !Self.files.fileExists(atPath: profile.path) })
+        XCTAssertEqual(try Data(contentsOf: second), value)
+        XCTAssertEqual(try Data(contentsOf: otherAccount), value)
+
+        XCTAssertNotNil(AppActions.perform(action, context, nil))
+        XCTAssertTrue(Self.wait(5) { !Self.files.fileExists(atPath: storage.path) })
+        XCTAssertEqual(try Data(contentsOf: otherAccount), value)
     }
 
     func testTheStartInstallsTheRecorder() throws {

@@ -5,6 +5,7 @@
   "AppWiring -> ChatExportUI": "The wiring that the Mac app and TelegramHost share (#1244): it alone may see every package, and only the two apps link it",
   "AppWiring -> ChatListUI": "The wiring that the Mac app and TelegramHost share (#1244): it alone may see every package, and only the two apps link it",
   "AppWiring -> DataUsageUI": "The wiring that the Mac app and TelegramHost share (#1244): it alone may see every package, and only the two apps link it",
+  "AppWiring -> HTMLBubbles": "Share the existing per-account and per-peer widget-storage clear action on macOS, Linux and Windows without a Mac-only installer (#3882).",
   "AppWiring -> GroupCallScreenUI": "The wiring that the Mac app and TelegramHost share (#1244): it alone may see every package, and only the two apps link it",
   "AppWiring -> HiddenChats": "The wiring that the Mac app and TelegramHost share (#1244): it alone may see every package, and only the two apps link it",
   "AppWiring -> LockdownDialogs": "The wiring that the Mac app and TelegramHost share (#1244): it alone may see every package, and only the two apps link it",

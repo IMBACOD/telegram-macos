@@ -12,7 +12,6 @@ import ChatModeTypes
 import InputTextView
 import SettingsUI
 import PremiumUI
-import DataUsageUI
 import FeatureScreensUI
 import ChannelSettingsUI
 import ChatExportUI
@@ -211,7 +210,6 @@ func installAppActions() {
     installPreviewSenderAppActions()
     installWalletAppActions()
     installAvatarEditorAppActions()
-    installDataUsageAppActions()
     installCallsAppActions()
     installGroupCallScreenAppActions()
     installPeerInfoAppActions()
@@ -698,10 +696,6 @@ private func installCallsAppActions() {
         }
     }
     AppActions.register(.callsRequestOrJoinConferenceCall, joinConference)
-}
-
-private func installDataUsageAppActions() {
-    AppActions.register(.dataUsageClearWidgetStorage) { HTMLWidgetStorage.shared.removeAll(basePath: $0.account.basePath, peerId: $1) }
 }
 
 private func installAvatarEditorAppActions() {
