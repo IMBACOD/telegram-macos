@@ -1,0 +1,63 @@
+name: Group call Windows 2022 native tests
+on:
+  push:
+    branches: [ci-group-call-windows-2022]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+          installer-args: OptionsInstallAssertsToolchain=0 OptionsInstallNoAssertsToolchain=1
+      - name: Public engine sources
+        shell: bash
+        run: |
+          git config --global core.longpaths true
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine
+      - name: Stage and build real engine
+        shell: pwsh
+        run: |
+          python -B tools/engine/stage.py "$PWD/.engine"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "TELEGRAM_ENGINE=$PWD/.engine" >> $env:GITHUB_ENV
+          Set-Location .engine
+          cargo build --release --manifest-path native/Cargo.toml
+      - name: Build real call engine
+        shell: pwsh
+        run: |
+          git submodule update --init -- submodules/tg_owt submodules/tgcalls
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C submodules/telegram-ios submodule update --init -- third-party/td/td
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install meson
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) { choco install nasm -y; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $env:PATH += ";C:\\Program Files\\NASM" }
+          python -B core-xprojects/calls/calls_windows.py core-xprojects/calls/build --jobs 3
+          if ($LASTEXITCODE -ne 0) {
+            $code = $LASTEXITCODE
+            Get-ChildItem core-xprojects/calls/build/x64/build -Filter "*.log" -File | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content $_.FullName -Tail 100 }
+            exit $code
+          }
+          $CallLib = "$PWD/core-xprojects/calls/build/x64/lib"
+          if (-not (Test-Path "$CallLib/call_engine.dll")) { throw "Missing native call engine" }
+          "CLIENT_CALLS_LIBRARY=$CallLib" >> $env:GITHUB_ENV
+          $CallLib >> $env:GITHUB_PATH
+          "$PWD/.engine/native/target/release" >> $env:GITHUB_PATH
+      - name: Compile and test shared group call packages
+        shell: pwsh
+        run: |
+          swift test --package-path packages/AppWiring --scratch-path .build/group-wiring --filter GroupCallWiringTests -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --disable-index-store
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          swift test --package-path packages/GroupCallScreenUI --scratch-path .build/group-call -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --disable-index-store
