@@ -1,6 +1,5 @@
 import PlatformServices
 import Foundation
-import CoreFoundation
 
 public final class HTMLWidgetStore {
     public static let shared = HTMLWidgetStore()
@@ -86,7 +85,7 @@ public final class HTMLWidgetStore {
     public func startPrune(basePath: String) -> Bool {
         pruneLock.lock()
         defer { pruneLock.unlock() }
-        return pruning.start(basePath: basePath, now: CFAbsoluteTimeGetCurrent())
+        return pruning.start(basePath: basePath, now: Date.timeIntervalSinceReferenceDate)
     }
 
     private func flushAll() {
