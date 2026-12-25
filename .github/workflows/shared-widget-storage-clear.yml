@@ -1,0 +1,95 @@
+name: Shared widget storage checks
+on:
+  push:
+    branches: [ci-shared-widget-storage-clear]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    timeout-minutes: 180
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git python3 curl ca-certificates build-essential pkg-config libasound2-dev libssl-dev clang-18 lld-18 llvm-18 cmake ninja-build zstd unzip meson nasm gperf make perl libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libfreetype6-dev mesa-vulkan-drivers
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Public engine sources
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine
+      - name: Stage and build real engine
+        shell: bash
+        run: |
+          python3 -B tools/engine/stage.py "$PWD/.engine"
+          echo "TELEGRAM_ENGINE=$PWD/.engine" >> "$GITHUB_ENV"
+          cd .engine
+          cargo build --release --manifest-path native/Cargo.toml
+      - name: Compile and test shared widget storage packages
+        shell: bash
+        run: |
+          python3 -B tools/test-linux-packages AppWiring HTMLBubbles
+          swift test --package-path packages/AppWiring
+          swift test --package-path packages/HTMLBubbles --filter WidgetStorageTests
+      - name: Run real host account storage regression
+        shell: bash
+        run: |
+          git submodule update --init -- submodules/tg_owt submodules/tgcalls submodules/tlottie
+          git -C submodules/telegram-ios submodule update --init -- third-party/td/td
+          python3 -B packages/TelegramHost/build.py --engine "$PWD/.engine" --test --jobs 3
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Public engine sources
+        shell: bash
+        run: |
+          git config --global core.longpaths true
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine
+      - name: Stage and build real engine
+        shell: pwsh
+        run: |
+          python -B tools/engine/stage.py "$PWD/.engine"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "TELEGRAM_ENGINE=$PWD/.engine" >> $env:GITHUB_ENV
+          Set-Location .engine
+          cargo build --release --manifest-path native/Cargo.toml
+      - name: Compile and test shared widget storage packages
+        shell: pwsh
+        run: |
+          python -B tools/test-linux-packages AppWiring HTMLBubbles
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          swift test --package-path packages/AppWiring -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --disable-index-store
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          swift test --package-path packages/HTMLBubbles --filter WidgetStorageTests -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --disable-index-store
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Host build prerequisites
+        shell: bash
+        run: |
+          git submodule update --init -- submodules/tg_owt submodules/tgcalls
+          git -C submodules/telegram-ios submodule update --init -- third-party/td/td
+          python -m pip install meson
+      - name: Run real host account storage regression
+        shell: pwsh
+        run: |
+          python -B packages/TelegramHost/build.py --engine "$PWD/.engine" --test --jobs 3
