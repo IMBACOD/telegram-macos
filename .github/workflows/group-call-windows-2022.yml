@@ -44,6 +44,21 @@ jobs:
           python -m pip install meson
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) { choco install nasm -y; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; $env:PATH += ";C:\\Program Files\\NASM" }
+          $SwiftBin = Split-Path (Get-Command swiftc).Source
+          if (-not (Test-Path "$SwiftBin/clang.exe")) { throw "Swift clang is missing" }
+          $env:CALLS_SWIFT_BIN = $SwiftBin
+          @'
+          from pathlib import Path
+          import os
+          p = Path("core-xprojects/calls/calls_windows.py")
+          s = p.read_text(encoding="utf-8")
+          marker = "    return studio\n"
+          assert s.count(marker) == 1
+          s = s.replace(marker, '    studio["PATH"] = os.environ["CALLS_SWIFT_BIN"] + ";" + studio["PATH"]\n' + marker)
+          p.write_text(s, encoding="utf-8")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff -- core-xprojects/calls/calls_windows.py
           python -B core-xprojects/calls/calls_windows.py core-xprojects/calls/build --jobs 3
           if ($LASTEXITCODE -ne 0) {
             $code = $LASTEXITCODE
@@ -58,6 +73,9 @@ jobs:
       - name: Compile and test shared group call packages
         shell: pwsh
         run: |
-          swift test --package-path packages/AppWiring --scratch-path .build/group-wiring --filter GroupCallWiringTests -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --disable-index-store
+          swift test --package-path packages/AppWiring --scratch-path .build/group-wiring --filter GroupCallWiringTests -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH 2>&1 | Tee-Object -FilePath wiring-tests.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          swift test --package-path packages/GroupCallScreenUI --scratch-path .build/group-call -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --disable-index-store
+          if (-not (Select-String -Path wiring-tests.log -Pattern 'Executed [1-9][0-9]* tests?, with 0 failures' -Quiet)) { throw "Wiring XCTest cases did not execute" }
+          swift test --package-path packages/GroupCallScreenUI --scratch-path .build/group-call -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH 2>&1 | Tee-Object -FilePath group-tests.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path group-tests.log -Pattern 'Executed [1-9][0-9]* tests?, with 0 failures' -Quiet)) { throw "Group call XCTest cases did not execute" }
