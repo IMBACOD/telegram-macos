@@ -31,7 +31,10 @@ jobs:
       - shell: pwsh
         run: |
           swift --version
-          swift test --package-path packages/HTMLWidgetStore --jobs 3 -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH --disable-index-store
+          swift test --package-path packages/HTMLWidgetStore --jobs 3 -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH 2>&1 | Tee-Object -FilePath widget-store-tests.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { exit $code }
+          if (-not (Select-String -Path widget-store-tests.log -Pattern 'Executed 16 tests, with 0 failures' -Quiet)) { throw 'Expected all 16 XCTest cases to execute' }
   macos:
     runs-on: xcode-27
     timeout-minutes: 30
