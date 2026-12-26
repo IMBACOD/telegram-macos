@@ -1,0 +1,86 @@
+name: LoomDesktop first text frame profile (Linux)
+on:
+  push:
+    branches:
+      - test/loom-first-text-profile
+    paths:
+      - .github/workflows/loom-first-text-profile.yml
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Loom
+          ref: ddfb97b73b4071d28dd1838679941ba1fc84253a
+          persist-credentials: false
+      - name: Install official Linux host dependencies
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "ddfb97b73b4071d28dd1838679941ba1fc84253a"
+          sudo apt-get update
+          sudo apt-get install -y imagemagick libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config x11-apps xdotool xvfb
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        with:
+          swift-version: '6.2.3'
+      - uses: ./.github/actions/setup-ffmpeg
+      - name: Build only Release LoomDesktop with benchmark counters
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          cargo --version
+          LOOM_BENCH=1 LOOM_HOST_AVX2=0 CARGO_PROFILE_RELEASE_DEBUG=1 bash Devkit/desktop/package.sh
+      - name: Five fresh stock-program runs of chat-stream-burst
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PROFILE_DIR="$PWD/first-text-profile"
+          mkdir -p "$PROFILE_DIR"
+          cd Devkit/desktop/dist/LoomDesktop
+          for i in 1 2 3 4 5; do
+            xvfb-run -a -s '-screen 0 1920x1440x24' ./LoomDesktop --bench chat-stream-burst --frames 240 --json "$PROFILE_DIR/run-$i.json" 2>&1 | tee "$PROFILE_DIR/run-$i.log"
+          done
+          python3 - <<'PY'
+          import json, os, statistics
+          from pathlib import Path
+          directory=Path(os.environ['PROFILE_DIR'])
+          reports=[json.loads((directory / f'run-{i}.json').read_text()) for i in range(1,6)]
+          frames=[]
+          for i, report in enumerate(reports,1):
+              values=report.get('frameMs')
+              assert isinstance(values,list) and len(values)==240 and all(isinstance(x,(int,float)) for x in values), 'no actual 240-frame benchmark data'
+              frames.append(values)
+              stages=report.get('stages',{})
+              print('Run',i,'first and max frame ms',values[0],max(values),'first frame stages',stages.get('names'),(stages.get('cpuMs') or [None])[0])
+              print('Graphics',report.get('graphics'),'peak MB',report.get('peakMegabytes'),'instructions',report.get('megaInstructions'))
+          print('Median first frame ms:',statistics.median(v[0] for v in frames))
+          print('Median maximum frame ms:',statistics.median(max(v) for v in frames))
+          print('Stock baseline only. No optimization or verified arena record.')
+          PY
+      - name: Optional symbol profile if Linux runner permits hardware sampling
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PROFILE_DIR="$PWD/first-text-profile"
+          if ! command -v perf >/dev/null || ! perf stat -e task-clock true >/dev/null 2>&1; then
+            echo "perf unavailable or perf_event access denied; first-frame stages are available but function attribution is not."
+            exit 0
+          fi
+          cd Devkit/desktop/dist/LoomDesktop
+          if xvfb-run -a -s '-screen 0 1920x1440x24' perf record -F 499 -g --call-graph dwarf -o "$PROFILE_DIR/perf.data" -- ./LoomDesktop --bench chat-stream-burst --frames 240 --json "$PROFILE_DIR/profile-only.json"; then
+            perf report -i "$PROFILE_DIR/perf.data" --stdio --no-children --sort dso,symbol > "$PROFILE_DIR/perf-report.txt"
+            head -100 "$PROFILE_DIR/perf-report.txt"
+          else
+            echo "Symbol profiling did not complete; not a measured function-level contribution."
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: loom-first-text-profile
+          if-no-files-found: ignore
+          path: first-text-profile/
