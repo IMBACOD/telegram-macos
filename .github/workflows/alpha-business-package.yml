@@ -1,0 +1,63 @@
+name: Alpha BusinessUI integrated regression (fork only)
+on:
+  push:
+    branches: ['test/alpha-business-package']
+permissions:
+  contents: read
+jobs:
+  business-ui:
+    if: github.repository == 'IMBACOD/telegram-macos'
+    runs-on: ubuntu-latest
+    container:
+      image: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git python3 curl ca-certificates build-essential pkg-config libasound2-dev libssl-dev clang-18 lld-18 llvm-18 cmake ninja-build zstd unzip meson nasm gperf make perl libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.101.0
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify the exact candidate and provision public engine sources
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          test "$(git rev-parse HEAD^)" = '5006d5b7767f376a02832b6e1f05833c6bee251d'
+          test "$(git hash-object 'packages/BusinessUI/Sources/BusinessUI/AutomaticBusinessMessageSetupChatContents.swift')" = 'a20665b853b9eeefd46b83d0b795f57a61412327'
+          test "$(git hash-object 'packages/BusinessUI/Tests/BusinessUITests/BusinessLoomScreensTests.swift')" = '5879d5f9a426f70183f5ff98f4d6a4e77c1eed3a'
+          test "$(git hash-object 'packages/ChannelSettingsUI/Sources/ChannelSettingsUI/WelcomeMessageSetupChatContents.swift')" = '54a877f146cfbc9656af7b7d71f533f70c31e254'
+          test "$(git hash-object 'packages/ChatModeTypes/Sources/ChatModeTypes/CustomChatMessageSelection.swift')" = '476af12519636cf1b98e2d9d2c229a3de3078cec'
+          git diff --numstat HEAD^ HEAD -- '*.swift' | awk '{n+=$1-$2; f++} END {print "Net Swift lines:", n; exit(n!=-1 || f!=4)}'
+          git submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+          git submodule update --init --recursive -- third-party/widget-sandbox
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios checkout --detach 'd97259c9d03100d284a1a1fe1da3428795872cfc'
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = 'd97259c9d03100d284a1a1fe1da3428795872cfc'
+          test -f packages/Loom/Package.swift
+          swift --version
+          rustc --version
+      - name: Stage and build the real portable engine
+        run: |
+          set -euo pipefail
+          python3 -B tools/engine/stage.py "$PWD/.engine"
+          test -f "$PWD/.engine/Package.swift"
+          echo "TELEGRAM_ENGINE=$PWD/.engine" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$PWD/.engine/native/target/release" >> "$GITHUB_ENV"
+          cd .engine
+          cargo build --release --manifest-path native/Cargo.toml
+      - name: Run actual BusinessUI package regression
+        run: |
+          set -euo pipefail
+          swift test --package-path packages/BusinessUI --scratch-path .build/alpha-package --jobs 3 --filter BusinessLoomScreensTests.testSelectedMessagesExpandEachAlbumOnlyOnce 2>&1 | tee /tmp/alpha-business-package.log
+          grep -E "Test Case .*testSelectedMessagesExpandEachAlbumOnlyOnce.* passed" /tmp/alpha-business-package.log
+          grep -E "Executed 1 test(s)?, with 0 failures" /tmp/alpha-business-package.log
