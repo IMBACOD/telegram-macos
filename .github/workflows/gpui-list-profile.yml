@@ -1,0 +1,69 @@
+name: GPUI list baseline profile (macOS)
+on:
+  push:
+    branches:
+      - test/gpui-list-profile
+    paths:
+      - .github/workflows/gpui-list-profile.yml
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Loom
+          ref: cc7d5da17ea7935da1cc4cbfa21cbf99a2ceedae
+          persist-credentials: false
+      - name: Confirm Metal before building
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "cc7d5da17ea7935da1cc4cbfa21cbf99a2ceedae"
+          swift -e 'import Metal; import Darwin; guard let d = MTLCreateSystemDefaultDevice() else { print("No Metal device; profiling cannot proceed"); exit(78) }; print("Metal device:", d.name)'
+          sudo xcode-select --switch /Applications/Xcode_26.2.app
+          swift --version
+          cargo --version
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+      - name: Build GPUI bundle and one Release benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash Devkit/gpui/build.sh
+          LOOM_BENCH=1 swift build -c release --scratch-path .build/bench --product LoomLayoutBench
+      - name: Measure chat-stream-burst five times
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$(LOOM_BENCH=1 swift build -c release --scratch-path .build/bench --show-bin-path)/LoomLayoutBench"
+          LOOM_GPUI_STATS=1 LOOM_GPUI_BUNDLE="$PWD/Devkit/gpui/target/LoomGPUI.bundle" "$BIN" --backend gpui --scenario chat-stream-burst --runs 5 --frames 240 --unpaced --json "$PWD/profile.json" 2>&1 | tee profile.log
+          python3 - <<'PY'
+          import json,re,statistics
+          from pathlib import Path
+          report=json.loads(Path('profile.json').read_text())
+          scene=report['scenarios']['chat-stream-burst']
+          runs=scene['perRun']
+          assert report['backend']=='gpui' and report['machine']['optimized'] and len(runs)==5 and scene['submissions']>0, 'not a valid five-run GPUI Release profile'
+          print('Machine:',report['machine'])
+          print('GPUI submit count:',scene['submissions'])
+          print('Per-run values:',json.dumps(runs))
+          print('Mirror stages:',json.dumps(scene.get('mirrorStages')))
+          logs=Path('profile.log').read_text()
+          pairs=[(float(a),float(b)) for a,b in re.findall(r'upload ([0-9.]+), paint ([0-9.]+)',logs)]
+          print('Parse (upload label) / paint ms per frame blocks:',pairs)
+          if not pairs or not any(a+b>0 for a,b in pairs):
+              raise SystemExit('No nonzero actual parse/paint statistics; profile inconclusive')
+          print('Median parse and paint ms per frame:',statistics.median(a for a,b in pairs),statistics.median(b for a,b in pairs))
+          print('Main-thread frame times:',scene['frameMs'])
+          print('Screening profile only, not a measured improvement or verified arena record.')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpui-baseline-profile
+          if-no-files-found: ignore
+          path: |
+            profile.json
+            profile.log
