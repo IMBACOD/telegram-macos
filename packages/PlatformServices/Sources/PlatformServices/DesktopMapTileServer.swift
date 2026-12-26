@@ -40,7 +40,7 @@ public struct DesktopMapTileServer {
                 return pending
             }
             pending.keep(line.load(URLRequest(url: url)) { [weak self, weak pending, decode] data in
-                self?.idle.append(line)
+                if let self, self.idle.count < 6 { self.idle.append(line) }
                 guard let data else {
                     pending?.finish(nil)
                     return

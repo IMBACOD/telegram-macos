@@ -1,0 +1,43 @@
+name: Map tile idle pool regression (fork only)
+on:
+  push:
+    branches: ['test/map-session-idle-pool']
+permissions:
+  contents: read
+env:
+  SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+jobs:
+  compare:
+    if: github.repository == 'IMBACOD/telegram-macos'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Run stock and candidate against identical test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --quiet "$SWIFT_IMAGE"
+          source=packages/PlatformServices/Sources/PlatformServices/DesktopMapTileServer.swift
+          cp "$source" "$RUNNER_TEMP/map-candidate.swift"
+          trap 'cp "$RUNNER_TEMP/map-candidate.swift" "$source"' EXIT
+          git show HEAD^:"$source" > "$source"
+          run_tests() {
+            docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp --volume "$PWD:$PWD" --workdir "$PWD" "$SWIFT_IMAGE" swift test --package-path packages/PlatformServices --jobs 4 --filter DesktopMapTileServerTests
+          }
+          set +e
+          run_tests 2>&1 | tee "$RUNNER_TEMP/map-stock.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [[ "$status" == 0 ]] || ! grep -F 'XCTAssertEqual failed: ("7") is not equal to ("8") - Cancelled downloads must leave at most six idle sessions' "$RUNNER_TEMP/map-stock.log" || ! grep -E 'Executed 8 tests, with 1 failure(s)? \(0 unexpected\)' "$RUNNER_TEMP/map-stock.log"; then
+            echo 'Stock did not reproduce the exact expected regression; no result claimed.'
+            exit 1
+          fi
+          echo 'STOCK: expected regression reproduced (7 opened, expected 8; remaining 7 tests passed)'
+          cp "$RUNNER_TEMP/map-candidate.swift" "$source"
+          run_tests 2>&1 | tee "$RUNNER_TEMP/map-candidate.log"
+          grep -E 'Executed 8 tests, with 0 failure(s)? \(0 unexpected\)' "$RUNNER_TEMP/map-candidate.log"
+          echo 'CANDIDATE: all eight DesktopMapTileServerTests passed'

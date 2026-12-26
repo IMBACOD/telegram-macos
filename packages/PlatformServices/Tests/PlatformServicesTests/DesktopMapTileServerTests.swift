@@ -118,13 +118,17 @@ final class DesktopMapTileServerTests: XCTestCase {
 
     func testACancelledTileIsNotRead() throws {
         let tiles = try XCTUnwrap(server(address)?.tiles(.standard, isDark: false))
-        tiles.load256RGBA(tile) { _ in }.cancel()
-        XCTAssertTrue(network.answer([Data("late".utf8)]))
+        for _ in 0..<7 { tiles.load256RGBA(tile) { _ in XCTFail("Cancelled tile answered") }.cancel() }
+        for line in 0..<7 {
+            XCTAssertTrue(network.answer(line: line, [Data("late".utf8)]))
+        }
         XCTAssertEqual(read, [])
-        let second = tiles.load256RGBA(tile) { _ in }
-        XCTAssertTrue(network.answer([Data("tile".utf8)]))
-        second.cancel()
+        let loads = (0..<7).map { _ in tiles.load256RGBA(tile) { _ in } }
+        XCTAssertEqual(network.opened.count, 8, "Cancelled downloads must leave at most six idle sessions")
+        XCTAssertTrue(network.answer(line: 0, [Data("tile".utf8)]))
+        loads.forEach { $0.cancel() }
         XCTAssertEqual(stopped, 1)
+        for line in network.opened.indices where line != 0 { _ = network.answer(line: line, status: 404, []) }
     }
 
     func testWithoutANetworkATileAnswersNothing() throws {
