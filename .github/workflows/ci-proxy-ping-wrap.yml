@@ -1,0 +1,50 @@
+name: Proxy ping layout regression
+on:
+  push:
+    branches: [ci-proxy-ping-wrap]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  proxy:
+    runs-on: ubuntu-latest
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297e2ea316998a64
+    timeout-minutes: 30
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git python3 curl ca-certificates build-essential pkg-config libssl-dev clang-18 lld-18 libfontconfig1-dev libfreetype6-dev fonts-dejavu-core
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Pinned Loom sources
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule update --init --depth 1 -- packages/Loom
+      - name: Build only the Loom document test runner
+        shell: bash
+        run: |
+          swift --version
+          test_bin="$(tools/loom/loom --print-bin-path)"
+          test -x "$test_bin"
+          echo "LOOM_BIN=$test_bin" >> "$GITHUB_ENV"
+      - name: Run only the proxy page tests before and after
+        shell: bash
+        run: |
+          set -euo pipefail
+          page=packages/SettingsUI/Sources/SettingsUI/Loom/proxy.list.loom
+          cp "$page" /tmp/proxy-candidate.loom
+          git show 814f749428b206e370756f23bbe8df62986d4e2d:"$page" > "$page"
+          set +e
+          tools/loom/loom test "$page" --filter "a long proxy ping wraps inside a narrow row" 2>&1 | tee baseline-proxy.log
+          status=${PIPESTATUS[0]}
+          set -e
+          cp /tmp/proxy-candidate.loom "$page"
+          if [ "$status" -eq 0 ]; then echo "The new test did not reproduce the original defect"; exit 1; fi
+          grep -F 'a long proxy ping wraps inside a narrow row' baseline-proxy.log
+          tools/loom/loom test "$page" 2>&1 | tee candidate-proxy.log
+          grep -F 'a long proxy ping wraps inside a narrow row' candidate-proxy.log
