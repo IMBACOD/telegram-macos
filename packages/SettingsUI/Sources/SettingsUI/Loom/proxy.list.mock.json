@@ -447,6 +447,64 @@
           }
         }
       }
+    },
+    "longPingNarrow": {
+      "libraries": {
+        "proxy.system": {
+          "value": false
+        },
+        "proxy.settings": {
+          "value": {
+            "enabled": true,
+            "selectedKind": "socks5",
+            "serverCount": 2,
+            "calls": true
+          }
+        },
+        "proxy.servers": {
+          "value": {
+            "saved": [
+              {
+                "id": "p1",
+                "kind": "socks5",
+                "active": false,
+                "selected": true,
+                "network": null,
+                "availability": "available",
+                "seconds": 9.999,
+                "address": "",
+                "host": "proxy.example.com",
+                "port": "1080"
+              },
+              {
+                "id": "p2",
+                "kind": "socks5",
+                "active": true,
+                "selected": false,
+                "network": "online",
+                "availability": "unavailable",
+                "seconds": 0,
+                "address": "",
+                "host": "proxy.example.com",
+                "port": "1080"
+              }
+            ],
+            "active": {
+              "id": "p2",
+              "kind": "socks5",
+              "active": true,
+              "selected": false,
+              "network": "online",
+              "availability": "unavailable",
+              "seconds": 0,
+              "address": "",
+              "host": "proxy.example.com",
+              "port": "1080"
+            }
+          }
+        }
+      },
+      "width": 250
     }
   }
 }

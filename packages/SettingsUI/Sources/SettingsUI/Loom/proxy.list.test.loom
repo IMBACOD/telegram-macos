@@ -210,3 +210,15 @@ test "tapping the off enable switch enables proxy when enabled has no active ser
     expectCall("proxy.enable", count: 1)
     expectCall("proxy.disable", count: 0)
 }
+
+test "a long proxy ping wraps inside a narrow row" {
+    scenario("longPingNarrow")
+    set(measureButtons: true)
+    expect(element("reason:p1").text == proxyConnectionStatus(state("known").saved[0], "available"))
+    expect(element("reason:p1").frame.height > element("reason:p2").frame.height * 1.5)
+    expect(element("reason:p1").frame.y + element("reason:p1").frame.height <= element("p1").frame.y + element("p1").frame.height)
+    set(measureButtons: false)
+    expect(element("reason:p1").text == lower(l10n("ProxySettings.Socks5")) + ": " + proxyConnectionStatus(state("known").saved[0], "available"))
+    expect(element("reason:p1").frame.height > element("reason:p2").frame.height * 1.5)
+    expect(element("reason:p1").frame.y + element("reason:p1").frame.height <= element("p1").frame.y + element("p1").frame.height)
+}
