@@ -1,0 +1,182 @@
+name: Linux offline sample reuse (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: linux-offline-sample-reuse
+  cancel-in-progress: false
+
+jobs:
+  explore:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      TELEGRAM_SHA: 8c6abfb3a2020249a7f1e9435b679ee58bfb849e
+      LOOM_SHA: 3a3404d17fe4edf706da18a01c4537fdc6296fa9
+      ENGINE_SHA: d97259c9d03100d284a1a1fe1da3428795872cfc
+      SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    steps:
+      - name: Verify the original artifact identity and digest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/reuse-result" "$RUNNER_TEMP/reuse-package"
+          gh api repos/IMBACOD/telegram-macos/actions/artifacts/17932964045 > "$RUNNER_TEMP/artifact.json"
+          python3 - "$RUNNER_TEMP/artifact.json" <<'PY'
+          import json, sys
+          a=json.load(open(sys.argv[1]))
+          assert a["id"] == 17932964045
+          assert a["workflow_run"]["id"] == 51994804915
+          assert a["workflow_run"]["head_sha"] == "8d015f3e0ca402918365463b36f428d5b9738251"
+          assert a["name"] == "telegram-linux-debug-8c6abfb3a2020249a7f1e9435b679ee58bfb849e"
+          assert a["digest"] == "sha256:72878e1c8bab00b3228f634657ff457500ef7e3fd3d5b3e89ae9f91dec40169f"
+          assert not a["expired"]
+          print("Original package identity and digest metadata verified")
+          PY
+
+      - name: Download our own pinned package from the previous successful run
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: IMBACOD/telegram-macos
+          run-id: 51994804915
+          artifact-ids: 17932964045
+          path: ${{ runner.temp }}/reuse-package
+
+      - name: Verify package checksums and pinned source provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/reuse-package"
+          sha256sum -c SHA256SUMS
+          grep -Fx "telegram=$TELEGRAM_SHA" provenance.txt
+          grep -Fx "loom=$LOOM_SHA" provenance.txt
+          grep -Fx "documented-public-engine=$ENGINE_SHA" provenance.txt
+          grep -Fx "swift-image=$SWIFT_IMAGE" provenance.txt
+          cp provenance.txt SHA256SUMS image-id.txt "$RUNNER_TEMP/reuse-result/"
+          cp "$RUNNER_TEMP/artifact.json" "$RUNNER_TEMP/reuse-result/"
+
+      - name: Recreate the runtime from the same pinned base and original Linux toolkit
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Reinstall the same distro toolkit as the proven build; no Swift/Rust
+          # source checkout or app compilation. The original image ID is recorded
+          # for comparison, not claimed to be byte-identical to this new image.
+          cat >"$RUNNER_TEMP/runtime.Dockerfile" <<'DOCKER'
+          ARG BASE
+          FROM ${BASE}
+          RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              ca-certificates curl git python3 file clang-18 lld-18 llvm-18 cmake ninja-build meson nasm gperf make perl pkg-config gcc g++ binutils \
+              libasound2-dev libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev \
+              libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libx11-xcb-dev \
+              libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libwayland-dev libwebkit2gtk-4.1-dev \
+              xvfb xauth dbus-x11 mesa-vulkan-drivers fonts-dejavu-core tesseract-ocr tesseract-ocr-eng \
+              && rm -rf /var/lib/apt/lists/*
+          RUN swift --version | grep -F '6.4.4' && command -v xvfb-run && command -v dbus-run-session
+          DOCKER
+          docker build --build-arg BASE="$SWIFT_IMAGE" -t loom-offline-runtime:ci - <"$RUNNER_TEMP/runtime.Dockerfile"
+          docker image inspect loom-offline-runtime:ci --format '{{.Id}}' > "$RUNNER_TEMP/reuse-result/runtime-image-id.txt"
+
+      - name: Run three bounded offline sample actions without rebuilding
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -i --network none --security-opt=no-new-privileges \
+            -v "$RUNNER_TEMP/reuse-package:/package:ro" \
+            -v "$RUNNER_TEMP/reuse-result:/result" \
+            loom-offline-runtime:ci bash -s <<'SMOKE'
+          set -euo pipefail
+          private="$(mktemp -d)"
+          (cd /package && sha256sum -c SHA256SUMS)
+          tar -xzf /package/Telegram-linux-x86_64.tar.gz -C "$private"
+          export HOME="$private/home" XDG_CONFIG_HOME="$private/config" XDG_DATA_HOME="$private/data"
+          export XDG_CACHE_HOME="$private/cache" XDG_RUNTIME_DIR="$private/runtime"
+          mkdir -m 700 -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR" \
+            "$private/account" "$private/seed" "$private/actions-account" "$private/actions-seed"
+          export TG_OFFLINE_SEED_MESSAGES=1 SWIFT_BACKTRACE=enable=no
+          executable="$private/Telegram-linux-x86_64/Telegram"
+          test -x "$executable"
+          test -x "$executable.bin"
+          file "$executable.bin" | tee /result/executable.txt
+          sha256sum "$executable.bin" | sed 's@  .*@  Telegram.bin@' >> /result/executable.txt
+          # Original positive control: independently exercise runtime + screenshot.
+          timeout 90s xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- \
+            "$executable" --root "$private/account" --sample "$private/seed" \
+            --day --size 900x640 --open settings.network_usage --wait 2 \
+            --shot /result/sample.png --tree /result/sample-tree.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          assert Path("/result/sample.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+          tree=json.loads(Path("/result/sample-tree.json").read_text())
+          def reset(x):
+              return isinstance(x,dict) and (x.get("id")=="reset" or any(reset(v) for v in x.values())) or isinstance(x,list) and any(reset(v) for v in x)
+          assert reset(tree), "Original positive-control Reset missing"
+          print("Original runtime smoke reproduced")
+          PY
+          cat > "$private/pages.jsonl" <<'PAGES'
+          {"id":"settings.archive","state":{},"click":["unmuted"]}
+          {"id":"settings.archive","state":{},"click":["folders"]}
+          {"id":"settings.network_usage","state":{},"click":["reset"]}
+          PAGES
+          set +e
+          timeout 150s xvfb-run -a -s '-screen 0 1280x1200x24' dbus-run-session -- \
+            "$executable" --root "$private/actions-account" --sample "$private/actions-seed" \
+            --day --size 1000x1000 --pages "$private/pages.jsonl" --press-pages \
+            --shot "$private/final.png" > "$private/actions.stdout" 2> "$private/actions.stderr"
+          rc=$?
+          set -e
+          # Publish only relevant sample protocol; not account directories or
+          # arbitrary process logs. A missing press/result is not a pass.
+          python3 - "$private/actions.stderr" "$rc" <<'PY'
+          import json, re, sys
+          from pathlib import Path
+          expected=[("settings.archive","unmuted"),("settings.archive","folders"),("settings.network_usage","reset")]
+          current=None; rows=[]; end=False; evidence=[]
+          for line in Path(sys.argv[1]).read_text(errors="replace").splitlines():
+              m=re.search(r'(?:^| )page-(opens|refused|press|effect|action|shown|closed|end)(?: (.*))?$',line)
+              if not m: continue
+              kind, value=m.group(1),m.group(2) or ""
+              evidence.append("page-"+kind+(" "+value if value else ""))
+              if kind=="opens":
+                  current={"page":value,"presses":0,"answer":None,"actions":[],"effects":[],"closed":False,"refused":False}
+                  rows.append(current)
+              elif kind=="end": end=True
+              elif current is not None:
+                  if kind=="press": current["presses"]+=1
+                  elif kind=="shown": current["answer"]=json.loads(value).get("answer")
+                  elif kind=="action": current["actions"].append(value)
+                  elif kind=="effect": current["effects"].append(value)
+                  elif kind=="closed": current["closed"]=True
+                  elif kind=="refused": current["refused"]=True
+          for i,row in enumerate(rows):
+              row["control"]=expected[i][1] if i<len(expected) else "unexpected"
+              row["protocol_complete"]=i<len(expected) and row["page"]==expected[i][0] and row["presses"]==1 and row["closed"] and not row["refused"] and row["answer"] is not None
+              answer=row["answer"] or ""
+              row["observation"]=("changed" if answer=="changed" and not row["actions"] else
+                                  "confirmation/view opened" if i==2 and answer.startswith("opened ") and not row["actions"] else
+                                  "not confirmed")
+          result={"source":"8c6abfb3a2020249a7f1e9435b679ee58bfb849e","exit":int(sys.argv[2]),"page_end":end,"expected":expected,"rows":rows}
+          Path("/result/actions-protocol.txt").write_text("\n".join(evidence)+"\n")
+          Path("/result/actions-result.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result,indent=2))
+          assert int(sys.argv[2])==0 and end and len(rows)==len(expected) and all(row["protocol_complete"] for row in rows), "Exploratory action protocol incomplete"
+          PY
+          SMOKE
+
+      - name: Preserve only sample screenshots and action evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-linux-reuse-exploration-8c6abfb3
+          path: ${{ runner.temp }}/reuse-result/
+          if-no-files-found: warn
+          retention-days: 7
