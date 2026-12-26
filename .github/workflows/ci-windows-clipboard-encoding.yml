@@ -1,0 +1,29 @@
+name: Windows clipboard regression
+on:
+  push:
+    branches: [ci-windows-clipboard-encoding]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  clipboard:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Run Windows clipboard suite
+        shell: pwsh
+        run: |
+          swift --version
+          swift test --package-path packages/PlatformServices --filter WindowsPasteboardTests -j 2 --build-system native -Xcxx -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH 2>&1 | Tee-Object -FilePath clipboard.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $log = Get-Content clipboard.log -Raw
+          if ($log -notmatch 'Executed 32 tests, with 0 failures') { throw 'Expected 32 executed and passing tests' }
+          if ($log -notmatch 'testStringsAndUTF8DataProduceTheSameEntries.*passed') { throw 'New regression did not execute' }
+          Write-Host 'Confirmed 32 passed including string/data equivalence'
