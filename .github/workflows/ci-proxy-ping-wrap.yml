@@ -23,6 +23,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          git config --global --add safe.directory "$PWD"
           page=packages/SettingsUI/Sources/SettingsUI/Loom/proxy.list.loom
           git cat-file -e 814f749428b206e370756f23bbe8df62986d4e2d:"$page"
           git show 814f749428b206e370756f23bbe8df62986d4e2d:"$page" > /tmp/proxy-baseline.loom
