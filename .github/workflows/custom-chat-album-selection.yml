@@ -1,0 +1,92 @@
+name: Custom chat album selection (fork only)
+on:
+  push:
+    branches: ['test/custom-chat-album-selection']
+permissions:
+  contents: read
+env:
+  SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+jobs:
+  test:
+    if: github.repository == 'IMBACOD/telegram-macos'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify Swift diff and extract exact old implementations
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --numstat HEAD^ HEAD -- '*.swift'
+          git diff --numstat HEAD^ HEAD -- '*.swift' | awk '{n+=$1-$2} END {print "Net Swift lines:", n; exit(n>0)}'
+          mkdir -p .album-ci
+          python3 - <<'PY'
+          import pathlib, re, subprocess
+          business = 'packages/BusinessUI/Sources/BusinessUI/AutomaticBusinessMessageSetupChatContents.swift'
+          welcome = 'packages/ChannelSettingsUI/Sources/ChannelSettingsUI/WelcomeMessageSetupChatContents.swift'
+          regression = 'packages/BusinessUI/Tests/BusinessUITests/BusinessLoomScreensTests.swift'
+          def stock(path, name):
+              src = subprocess.check_output(['git', 'show', f'HEAD^:{path}'], text=True)
+              match = re.search(r'^        func messagesAtIds\([^\n]+\n(.*?)^        \}', src, re.M | re.S)
+              assert match, path
+              lines = match.group(1).splitlines()
+              assert 'let messages = ' in lines[0] and 'return .single(filtered)' in lines[-1]
+              body = '\n'.join(lines[1:-1])
+              return f'func {name}(_ messages: [Sample], ids: [Int], album: Bool) -> [Sample] {{\n{body}\n    return filtered\n}}\n'
+          src = pathlib.Path(regression).read_text()
+          actual = re.search(r'^    func testSelectedMessagesExpandEachAlbumOnlyOnce\(\) \{\n.*?^    \}', src, re.M | re.S)
+          assert actual
+          header = '''import XCTest
+          struct Sample { let id: Int; let groupingKey: Int? }
+          '''
+          footer = r'''
+          final class IsolatedAlbumTests: XCTestCase {
+          ''' + actual.group(0) + r'''
+          
+              func testTheExactOldBusinessAlgorithmAndWelcomeParity() {
+                  let simple = [Sample(id: 1, groupingKey: 10), Sample(id: 2, groupingKey: 10), Sample(id: 3, groupingKey: 10)]
+                  XCTAssertEqual(stockBusiness(simple, ids: [1, 2], album: true).map(\.id), [1, 2, 2, 3, 1, 3])
+                  XCTAssertEqual(customChatMessages(simple, ids: [1, 2], album: true, id: \.id, grouping: \.groupingKey).map(\.id), [1, 2, 3])
+                  var cases = 0, duplicatesBefore = 0
+                  for assignment in 0..<729 {
+                      var remaining = assignment
+                      let items = (0..<6).map { id -> Sample in
+                          let group = remaining % 3
+                          remaining /= 3
+                          return Sample(id: id, groupingKey: group == 0 ? nil : group)
+                      }
+                      for mask in 0..<64 {
+                          let ids = items.filter { mask & (1 << $0.id) != 0 }.map(\.id)
+                          for album in [false, true] {
+                              let before = stockBusiness(items, ids: ids, album: album).map(\.id)
+                              let welcome = stockWelcome(items, ids: ids, album: album).map(\.id)
+                              let after = customChatMessages(items, ids: ids, album: album, id: \.id, grouping: \.groupingKey).map(\.id)
+                              XCTAssertEqual(after, welcome, "assignment \(assignment), mask \(mask), album \(album)")
+                              XCTAssertEqual(Set(after).count, after.count)
+                              if !album { XCTAssertEqual(after, before) }
+                              if Set(before).count != before.count { duplicatesBefore += 1 }
+                              cases += 1
+                          }
+                      }
+                  }
+                  XCTAssertEqual(cases, 93_312)
+                  XCTAssertEqual(duplicatesBefore, 22_592)
+                  print("ACTUAL SWIFT DIFFERENTIAL: \(cases) cases; stock duplicates \(duplicatesBefore); candidate 0; exact Welcome order and album=false parity")
+              }
+          }
+          XCTMain([testCase([
+              ("testSelectedMessagesExpandEachAlbumOnlyOnce", IsolatedAlbumTests.testSelectedMessagesExpandEachAlbumOnlyOnce),
+              ("testTheExactOldBusinessAlgorithmAndWelcomeParity", IsolatedAlbumTests.testTheExactOldBusinessAlgorithmAndWelcomeParity)
+          ])])
+          '''
+          pathlib.Path('.album-ci/main.swift').write_text(header + stock(business, 'stockBusiness') + stock(welcome, 'stockWelcome') + footer)
+          PY
+      - name: Compile exact new helper and run isolated Swift XCTest
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --quiet "$SWIFT_IMAGE"
+          docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp --volume "$PWD:$PWD" --workdir "$PWD" "$SWIFT_IMAGE" bash -ec 'swiftc packages/ChatModeTypes/Sources/ChatModeTypes/CustomChatMessageSelection.swift .album-ci/main.swift -o .album-ci/tests; .album-ci/tests'
