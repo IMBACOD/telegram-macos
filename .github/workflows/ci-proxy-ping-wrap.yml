@@ -8,7 +8,7 @@ permissions:
 jobs:
   proxy:
     runs-on: ubuntu-latest
-    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297e2ea316998a64
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
     timeout-minutes: 30
     steps:
       - name: Install build tools
