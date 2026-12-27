@@ -33,14 +33,14 @@ def capture(name, actions):
         except subprocess.TimeoutExpired as e:
             log.write_bytes(e.stdout or b"")
             status=-1
-        entry={"status":status,"steps":actions,"png":png.exists(),"tree":tree.exists()}
+        entry={"status":status,"steps":list(actions),"png":png.exists(),"tree":tree.exists()}
         REPORT["captures"][name]=entry
         if status or not png.exists() or not tree.exists(): return None
         # The screenshot, not only the tree, must prove controls visible.
         w,h=Image.open(png).size
         ocr=subprocess.run(["tesseract",str(png),"stdout","--psm","11","tsv"],capture_output=True,text=True,timeout=20,check=True)
         (OUT/f"{name}.tsv").write_text(ocr.stdout)
-        rows=[r for r in csv.DictReader(io.StringIO(ocr.stdout),delimiter="\t") if r.get("text","").strip()]
+        rows=[r for r in csv.DictReader(io.StringIO(ocr.stdout),delimiter="\t",quoting=csv.QUOTE_NONE) if r.get("text","").strip()]
         entry["ocr_text"]=" ".join(r["text"] for r in rows)
         return json.loads(tree.read_text()),rows,(w,h)
 
@@ -52,17 +52,49 @@ def nodes(tree):
         for x in tree.values(): yield from nodes(x)
 def visible(data,predicate):
     return [n for n in nodes(data[0]) if n.get("visible",True) and predicate(n)]
-def ocr_point(data, word):
-    hits=[r for r in data[1] if r["text"].strip("()[]:,.").casefold()==word.casefold()]
-    if len(hits)!=1: raise RuntimeError(f"Expected one visible OCR word {word!r}; got {len(hits)}")
-    x,y,w,h=map(int,(hits[0]["left"],hits[0]["top"],hits[0]["width"],hits[0]["height"]))
+def require_screenshot_scale(data):
+    # The verified 621d run captured 1800x1280 for --size 900x640.
+    # Accept only equal integer 1x or 2x scales, never guessed pane geometry.
     W,H=data[2]
-    return f"{round((x+w/2)*900/W)},{round((y+h/2)*640/H)}"
+    if (W,H) not in ((900,640),(1800,1280)):
+        raise RuntimeError(f"Unexpected screenshot dimensions {W}x{H}")
+    return W/900,H/640
+def ocr_point(data, word, region=(0,0,900,640)):
+    sx,sy=require_screenshot_scale(data)
+    points=[]
+    for r in data[1]:
+        if r.get("level")!="5" or r.get("text","").strip("()[]:,.").casefold()!=word.casefold():
+            continue
+        x,y,w,h=map(int,(r["left"],r["top"],r["width"],r["height"]))
+        if w<=0 or h<=0:continue
+        point=((x+w/2)/sx,(y+h/2)/sy)
+        if region[0]<=point[0]<=region[2] and region[1]<=point[1]<=region[3]:
+            points.append(point)
+    if len(points)!=1: raise RuntimeError(f"Expected one visible OCR word {word!r} in {region}; got {len(points)}")
+    x,y=points[0]
+    return f"{round(x)},{round(y)}"
 def click_node_global(node):
     x,y,w,h=node["frame"]
     if not (0<=x<x+w<=900 and 0<=y<y+h<=640):
         raise RuntimeError("Tree frame is not within logical full window")
     return f"{round(x+w/2)},{round(y+h/2)}"
+def paperclip_point(data):
+    # Real verified 621d tree: chat pane local x=0...600, host global x=300...900.
+    require_screenshot_scale(data)
+    root=visible(data,lambda n:n.get("depth")==0 and n.get("frame")==[0,0,900,640])
+    pane=visible(data,lambda n:n.get("depth")==1 and n.get("frame")==[300,0,600,640])
+    composer=visible(data,lambda n:n.get("id")=="screen.composer" and n.get("frame")==[0,0,600,640])
+    attach=visible(data,lambda n:n.get("label")=="Send media" and n.get("role")=="button" and n.get("tappable") is True)
+    glass=visible(data,lambda n:n.get("id")=="glass.attach")
+    if not root or not pane or len(composer)!=1 or len(attach)!=1 or len(glass)!=1:
+        raise RuntimeError("Cannot establish unique real attachment control and verified pane geometry")
+    a,g,c=attach[0],glass[0],composer[0]
+    if (a.get("frame")!=[12,588,40,40] or g.get("frame")!=a["frame"] or
+        not a.get("path","").startswith(c["path"]+".") or not g.get("path","").startswith(c["path"]+".")):
+        raise RuntimeError("Attachment button does not match verified chat-local glass control")
+    point=(300+12+20,588+20)
+    REPORT["attachment_control"]={"button":a,"glass":g,"composer":c,"pane_global":[300,0,600,640],"click":list(point)}
+    return f"{point[0]},{point[1]}"
 def poll_visible(data):
     if not data:return False
     text=" ".join(r["text"] for r in data[1]).casefold()
@@ -88,15 +120,14 @@ def route():
     steps+=["--click",first,"--wait","3"]
     data=capture("sample-message-lab",steps)
     if not data:raise RuntimeError("Real group chat failed")
-    attach=visible(data,lambda n:n.get("id")=="attach.button")
-    # Do not assume pane-local frame positions are global; preserve evidence if uncertain.
-    if len(attach)!=1:raise RuntimeError("No unique real attach.button tree control")
-    x,y,w,h=attach[0]["frame"]
-    if x<290 or y<300:raise RuntimeError("Attachment frame appears local/ambiguous; review actual screenshot before click")
-    steps+=["--click",click_node_global(attach[0]),"--wait","2"]
+    steps+=["--click",paperclip_point(data),"--wait","2"]
     data=capture("sample-attach-menu",steps)
     if not data:raise RuntimeError("Attachment menu not captured")
-    steps+=["--click",ocr_point(data,"Poll"),"--wait","3"]
+    # Menu point comes from actual screenshot, bounded right pane.
+    menu_words={r.get("text","").strip("()[]:,.").casefold() for r in data[1] if r.get("level")=="5"}
+    if not menu_words.intersection({"photo","photos","video","videos","file","files","location","article","checklist"}):
+        raise RuntimeError("No corroborating attachment menu text in actual screenshot")
+    steps+=["--click",ocr_point(data,"Poll",(300,0,900,640)),"--wait","3"]
     data=capture("poll-real-caller",steps)
     if not poll_visible(data):raise RuntimeError("Poll caller did not show visible complete form")
     REPORT["route"]="real Message Lab -> attachment menu -> Poll"
@@ -125,12 +156,16 @@ def main():
     focus_text=REPORT["captures"]["poll-stop-at-shift-tab"]["ocr_text"]
     if "Mon" not in focus_text or "Tue" not in focus_text:
         raise RuntimeError("Positive control failed: Mon/Tue not both visible; don't interpret Space/Return")
+    completed=[]
     for key,label in (("space","space"),("return","return"),("x","typed-x")):
         data=capture("poll-"+label,seq+(["--type",key] if label=="typed-x" else ["--key",key])+["--wait","1"])
         if not data:continue
+        completed.append(label)
         txt=REPORT["captures"]["poll-"+label]["ocr_text"].casefold()
         REPORT["captures"]["poll-"+label]["menu_words"]=[w for w in ("photo","sticker","location") if w in txt]
         REPORT["captures"]["poll-"+label]["field_nodes"]=visible(data,lambda n:n.get("id") in ("description","opt_1","opt_2","attach.opt_1"))
+    if len(completed)!=3:
+        raise RuntimeError(f"Incomplete independent replays: {completed}")
     REPORT["classification"]="CAPTURED; inspect actual focus screenshot, menu screenshots and typed-x location before deciding bug; no automatic claim"
 
 try: main()
