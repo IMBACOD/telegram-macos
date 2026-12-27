@@ -1,0 +1,229 @@
+name: Linux current sample baseline (clean helper environment)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-offline-sample-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      TELEGRAM_SHA: c298a6a477731bab02d394c810a15f20e8b68883
+      ENGINE_SHA: c97d9c5c6f13121ee7a07d28bc79cea30e3a5c77
+      SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    steps:
+      - name: Checkout only the pinned public upstream
+        uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: c298a6a477731bab02d394c810a15f20e8b68883
+          path: telegram-src
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Check disk budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+          # Only the disposable GitHub-hosted runner; no source or account data.
+          if [ "$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')" -lt 33554432 ] &&
+             [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          fi
+          df -h "$RUNNER_TEMP"
+          test "$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')" -ge 33554432 || {
+            echo "::error::Need 32 GiB free for this first build (planning guard, not measured upstream minimum)."
+            exit 1
+          }
+          mkdir -p "$RUNNER_TEMP/loom-release" "$RUNNER_TEMP/loom-smoke"
+
+      - name: Prepare official Swift and Linux toolkit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/loom-sample.Dockerfile" <<'DOCKER'
+          ARG BASE
+          FROM ${BASE}
+          RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              ca-certificates curl git python3 clang-18 lld-18 llvm-18 cmake ninja-build meson nasm gperf make perl pkg-config gcc g++ binutils \
+              libasound2-dev libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev \
+              libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libx11-xcb-dev \
+              libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libwayland-dev libwebkit2gtk-4.1-dev \
+              xvfb xauth dbus-x11 mesa-vulkan-drivers fonts-dejavu-core tesseract-ocr tesseract-ocr-eng \
+              && rm -rf /var/lib/apt/lists/*
+          RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+          ENV PATH="/root/.cargo/bin:${PATH}"
+          RUN swift --version | grep -F '6.4.4' && rustup --version && command -v plutil
+          DOCKER
+          docker build --build-arg BASE="$SWIFT_IMAGE" -t loom-offline-sample:ci - < "$RUNNER_TEMP/loom-sample.Dockerfile"
+          docker image inspect loom-offline-sample:ci --format '{{.Id}}' > "$RUNNER_TEMP/loom-release/image-id.txt"
+          df -h "$RUNNER_TEMP"
+
+      - name: Verify pins, stage engine, build and package Debug app
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -i \
+            -e TELEGRAM_SHA -e ENGINE_SHA -e SWIFT_IMAGE \
+            -v "$GITHUB_WORKSPACE/telegram-src:/src" \
+            -v "$RUNNER_TEMP/loom-release:/out" \
+            -w /src loom-offline-sample:ci bash -s <<'BUILD'
+          set -euo pipefail
+          # Only the public, exact source checkouts in this disposable container.
+          git config --global --add safe.directory /src
+          git config --global url.https://github.com/.insteadOf git@github.com:
+          test "$(git rev-parse HEAD)" = "$TELEGRAM_SHA"
+          LOOM_SHA="$(git rev-parse "$TELEGRAM_SHA:packages/Loom")"
+          test -n "$LOOM_SHA"
+          git diff --exit-code --ignore-submodules=all
+          paths=(packages/Loom third-party/widget-sandbox submodules/tlottie submodules/tg_owt submodules/tgcalls submodules/libprisma submodules/tinyasr)
+          for path in "${paths[@]}" submodules/telegram-ios; do git config --global --add safe.directory "/src/$path"; done
+          git submodule update --init -- "${paths[@]}"
+          for path in "${paths[@]}"; do
+            expected="$(git rev-parse "HEAD:$path")"
+            actual="$(git -C "$path" rev-parse HEAD)"
+            test "$actual" = "$expected"
+            printf 'submodule %s %s\n' "$path" "$actual"
+          done > /out/submodules.txt
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$LOOM_SHA"
+
+          # The upstream engine gitlink is private; the repository documents this
+          # public branch. Pin its known public revision, do not follow new HEAD.
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin \
+            https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios checkout --detach "$ENGINE_SHA"
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = "$ENGINE_SHA"
+          for path in third-party/mtproto-engine third-party/td/td; do
+            git config --global --add safe.directory "/src/submodules/telegram-ios/$path"
+            git -C submodules/telegram-ios submodule update --init -- "$path"
+            expected="$(git -C submodules/telegram-ios rev-parse "HEAD:$path")"
+            actual="$(git -C "submodules/telegram-ios/$path" rev-parse HEAD)"
+            test "$actual" = "$expected"
+            printf 'engine-submodule %s %s\n' "$path" "$actual"
+          done >> /out/submodules.txt
+          {
+            echo "telegram=$TELEGRAM_SHA"
+            echo "loom=$LOOM_SHA"
+            echo "documented-public-engine=$ENGINE_SHA"
+            echo "upstream-private-engine-gitlink=$(git rev-parse HEAD:submodules/telegram-ios)"
+            echo "swift-image=$SWIFT_IMAGE"
+            swift --version
+            rustc --version
+            python3 --version
+          } > /out/provenance.txt
+          # package.py stages its engine under <tree>/.build/engine, then
+          # passes --engine explicitly; helpers must not inherit that variable.
+          unset TELEGRAM_ENGINE TELEGRAM_RUST_STANDALONE
+          test -z "${TELEGRAM_ENGINE+x}"
+          test -z "${TELEGRAM_RUST_STANDALONE+x}"
+          engine=/src/packages/TelegramHost/.build/engine
+          {
+            echo "engine-path=$engine"
+            echo "engine-env-inherited=unset"
+            echo "standalone-env-inherited=unset"
+            echo "source-patch=none"
+          } >> /out/provenance.txt
+          python3 -B tools/package-app/package.py \
+            --tree packages/TelegramHost --configuration debug /out/Telegram-linux-x86_64
+          test -d "$engine"
+          test -s /out/Telegram-linux-x86_64.tar.gz
+          git diff --exit-code --ignore-submodules=all
+          test -s /src/rust/app/build/libloom_bridge.a
+          nm -g --defined-only /src/rust/app/build/libloom_bridge.a > /out/bridge-symbols.txt
+          for symbol in loom_bridge_read telegram_picture_reduction_tile telegram_png_encode telegram_jpeg_photo_fits telegram_jpeg_photo_start; do
+            grep -E "[[:space:]]$symbol$" /out/bridge-symbols.txt
+          done
+          for helper in CallAudioService CallPartsService CallVideoService DocumentService ImageDecodeService; do
+            test -x "/out/Telegram-linux-x86_64/$helper"
+            printf '%s: ' "$helper"
+            readelf -h "/out/Telegram-linux-x86_64/$helper" | grep -E 'Type:|Machine:'
+          done
+          sha256sum /src/rust/app/build/libloom_bridge.a >> /out/provenance.txt
+          du -sh "$engine" /src/packages/TelegramHost/.build /out/Telegram-linux-x86_64
+          BUILD
+
+      - name: Seal reusable package before smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/loom-release"
+          sha256sum Telegram-linux-x86_64.tar.gz provenance.txt submodules.txt image-id.txt bridge-symbols.txt > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Preserve reusable Debug package
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-linux-debug-${{ env.TELEGRAM_SHA }}
+          path: |
+            ${{ runner.temp }}/loom-release/Telegram-linux-x86_64.tar.gz
+            ${{ runner.temp }}/loom-release/provenance.txt
+            ${{ runner.temp }}/loom-release/submodules.txt
+            ${{ runner.temp }}/loom-release/image-id.txt
+            ${{ runner.temp }}/loom-release/bridge-symbols.txt
+            ${{ runner.temp }}/loom-release/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Smoke-test packaged app with an invented account and no network
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -i --network none --security-opt=no-new-privileges \
+            -v "$RUNNER_TEMP/loom-release:/package:ro" \
+            -v "$RUNNER_TEMP/loom-smoke:/result" \
+            loom-offline-sample:ci bash -s <<'SMOKE'
+          set -euo pipefail
+          # Entire HOME/account/seed is throwaway and never uploaded.
+          private="$(mktemp -d)"
+          (cd /package && sha256sum -c SHA256SUMS)
+          tar -xzf /package/Telegram-linux-x86_64.tar.gz -C "$private"
+          export HOME="$private/home" XDG_CONFIG_HOME="$private/config" XDG_DATA_HOME="$private/data"
+          export XDG_CACHE_HOME="$private/cache" XDG_RUNTIME_DIR="$private/runtime"
+          mkdir -m 700 -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR" \
+            "$private/account" "$private/seed"
+          export TG_OFFLINE_SEED_MESSAGES=1
+          timeout 90s xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- \
+            "$private/Telegram-linux-x86_64/Telegram" --root "$private/account" --sample "$private/seed" \
+            --day --size 900x640 --open settings.network_usage --wait 2 \
+            --shot /result/sample.png --tree /result/sample-tree.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          png = Path("/result/sample.png")
+          assert png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), "no valid PNG screenshot"
+          tree = json.loads(Path("/result/sample-tree.json").read_text())
+          def has_reset(x):
+              if isinstance(x, dict):
+                  return x.get("id") == "reset" or any(has_reset(v) for v in x.values())
+              return isinstance(x, list) and any(has_reset(v) for v in x)
+          assert has_reset(tree), "Network Usage page's Reset control not present"
+          PY
+          SMOKE
+
+      - name: Seal offline smoke evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/loom-smoke"
+          sha256sum sample.png sample-tree.json > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Preserve sample-only evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: telegram-linux-smoke-${{ env.TELEGRAM_SHA }}
+          path: |
+            ${{ runner.temp }}/loom-smoke/sample.png
+            ${{ runner.temp }}/loom-smoke/sample-tree.json
+            ${{ runner.temp }}/loom-smoke/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
