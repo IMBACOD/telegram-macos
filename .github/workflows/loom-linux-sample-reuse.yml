@@ -48,6 +48,7 @@ jobs:
           repository: IMBACOD/telegram-macos
           run-id: 51994804915
           artifact-ids: 17932964045
+          merge-multiple: true
           path: ${{ runner.temp }}/reuse-package
 
       - name: Verify package checksums and pinned source provenance
