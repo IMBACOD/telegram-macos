@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      TELEGRAM_SHA: c298a6a477731bab02d394c810a15f20e8b68883
+      TELEGRAM_SHA: 621d79db2bb90c9fd683ee9fe9f3e62583c0bc5a
       ENGINE_SHA: c97d9c5c6f13121ee7a07d28bc79cea30e3a5c77
       SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
     steps:
@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: TelegramMessenger/telegram-macos
-          ref: c298a6a477731bab02d394c810a15f20e8b68883
+          ref: 621d79db2bb90c9fd683ee9fe9f3e62583c0bc5a
           path: telegram-src
           persist-credentials: false
           fetch-depth: 1
@@ -82,7 +82,7 @@ jobs:
           git config --global url.https://github.com/.insteadOf git@github.com:
           test "$(git rev-parse HEAD)" = "$TELEGRAM_SHA"
           LOOM_SHA="$(git rev-parse "$TELEGRAM_SHA:packages/Loom")"
-          test -n "$LOOM_SHA"
+          test "$LOOM_SHA" = af3bd481c37cbe598feece9143d63f98a56c7a41
           git diff --exit-code --ignore-submodules=all
           paths=(packages/Loom third-party/widget-sandbox submodules/tlottie submodules/tg_owt submodules/tgcalls submodules/libprisma submodules/tinyasr)
           for path in "${paths[@]}" submodules/telegram-ios; do git config --global --add safe.directory "/src/$path"; done
