@@ -1,4 +1,4 @@
-name: Linux current sample baseline (clean helper environment)
+name: Linux Rich candidate diagnostic (single offline Debug build)
 
 on:
   workflow_dispatch:
@@ -7,23 +7,63 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-offline-sample-${{ github.ref }}
+  group: linux-rich-candidate-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
+    if: github.repository == 'IMBACOD/telegram-macos' && github.ref == 'refs/heads/test/linux-rich-candidate-6b03e098'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      TELEGRAM_SHA: c298a6a477731bab02d394c810a15f20e8b68883
+      TELEGRAM_SHA: 6b03e09881da28914149402ee0d0fa8c43116260
+      LOOM_SHA: af3bd481c37cbe598feece9143d63f98a56c7a41
+      PRIVATE_ENGINE_GITLINK: 32c67f0439d687ab81fb288ec40ca7df5f9d5e8b
+      ASSETS_SHA: cffe372cc00794be9d06d39ff3ef01542ad0bbf5
       ENGINE_SHA: c97d9c5c6f13121ee7a07d28bc79cea30e3a5c77
       SWIFT_IMAGE: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
     steps:
+      - name: Checkout only audited test assets
+        uses: actions/checkout@v4
+        with:
+          repository: IMBACOD/telegram-macos
+          ref: cffe372cc00794be9d06d39ff3ef01542ad0bbf5
+          path: assets-src
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: ci-test/rich-candidate-6b03e098
+          sparse-checkout-cone-mode: true
+
+      - name: Verify and copy isolated test files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C assets-src rev-parse HEAD)" = "$ASSETS_SHA"
+          test -z "$(git -C assets-src status --porcelain --untracked-files=all)"
+          src="$GITHUB_WORKSPACE/assets-src/ci-test/rich-candidate-6b03e098"
+          cat > "$RUNNER_TEMP/rich-expected" <<'SUMS'
+          4127019720834da9514752c7d57e93762fd78512625699bd92fdf793326c0152  FRESH-SHARED-WIRE-NOT-FOR-PR.patch
+          daf989c6594d563a20610c957f18cf27fd5338859f2462d01d13ecd501af9707  RICH-CANDIDATE-DIAGNOSTIC.md
+          6afd38d7af5f87d852ec76cc38407646ec6d6c82a91d93fd025d9f0e88319f13  offline-rich-export-seed.patch
+          0be029d25ac708eccef32352c51620c8355ac260e13a5997b0c5aa3f30916a1b  rich-candidate-driver.py
+          c81791228032f75b82eaeaee5394aab55abaf2bc90c080bcf3da8a3a60ce84f1  rich-offline-observe-only.patch
+          c2c4d1fa83d8b0aff2c1ccf86dce599fcb92e15f64071c1b400cab977c697cfe  rich-safe-destination-debug-only.patch
+          a2a76929550c8f69acd92c4e7d40578c1beaafc248867a1d7038d2bfb82b6144  verify_candidate.py
+          SUMS
+          cmp "$RUNNER_TEMP/rich-expected" "$src/SHA256SUMS"
+          (cd "$src" && sha256sum --strict -c SHA256SUMS)
+          mkdir -m 700 "$RUNNER_TEMP/rich-driver"
+          for file in $(awk '{print $2}' "$src/SHA256SUMS") SHA256SUMS; do
+            test -f "$src/$file" && test ! -L "$src/$file"
+            cp "$src/$file" "$RUNNER_TEMP/rich-driver/$file"
+          done
+          test "$(find "$src" -mindepth 1 -maxdepth 1 | wc -l)" -eq 8
+
       - name: Checkout only the pinned public upstream
         uses: actions/checkout@v4
         with:
           repository: TelegramMessenger/telegram-macos
-          ref: c298a6a477731bab02d394c810a15f20e8b68883
+          ref: 6b03e09881da28914149402ee0d0fa8c43116260
           path: telegram-src
           persist-credentials: false
           fetch-depth: 1
@@ -53,7 +93,7 @@ jobs:
           ARG BASE
           FROM ${BASE}
           RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-              ca-certificates curl git python3 clang-18 lld-18 llvm-18 cmake ninja-build meson nasm gperf make perl pkg-config gcc g++ binutils \
+              ca-certificates curl git python3 python3-pil clang-18 lld-18 llvm-18 cmake ninja-build meson nasm gperf make perl pkg-config gcc g++ binutils \
               libasound2-dev libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev \
               libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libx11-xcb-dev \
               libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-randr0-dev libxcb-xfixes0-dev libwayland-dev libwebkit2gtk-4.1-dev \
@@ -72,18 +112,21 @@ jobs:
         run: |
           set -euo pipefail
           docker run --rm -i \
-            -e TELEGRAM_SHA -e ENGINE_SHA -e SWIFT_IMAGE \
+            -e TELEGRAM_SHA -e LOOM_SHA -e PRIVATE_ENGINE_GITLINK -e ENGINE_SHA -e SWIFT_IMAGE -e ASSETS_SHA \
             -v "$GITHUB_WORKSPACE/telegram-src:/src" \
             -v "$RUNNER_TEMP/loom-release:/out" \
+            -v "$RUNNER_TEMP/rich-driver:/driver:ro" \
             -w /src loom-offline-sample:ci bash -s <<'BUILD'
           set -euo pipefail
           # Only the public, exact source checkouts in this disposable container.
           git config --global --add safe.directory /src
           git config --global url.https://github.com/.insteadOf git@github.com:
           test "$(git rev-parse HEAD)" = "$TELEGRAM_SHA"
-          LOOM_SHA="$(git rev-parse "$TELEGRAM_SHA:packages/Loom")"
-          test -n "$LOOM_SHA"
-          git diff --exit-code --ignore-submodules=all
+          test "$(git rev-parse HEAD:packages/Loom)" = "$LOOM_SHA"
+          test "$(git rev-parse HEAD:submodules/telegram-ios)" = "$PRIVATE_ENGINE_GITLINK"
+          test "$(git rev-parse HEAD:tools/package-app/package.py)" = da095d83e37a782ee6b976ce26c88aed6c5d06c6
+          test -z "$(git status --porcelain --untracked-files=all)"
+          (cd /driver && sha256sum --strict -c SHA256SUMS)
           paths=(packages/Loom third-party/widget-sandbox submodules/tlottie submodules/tg_owt submodules/tgcalls submodules/libprisma submodules/tinyasr)
           for path in "${paths[@]}" submodules/telegram-ios; do git config --global --add safe.directory "/src/$path"; done
           git submodule update --init -- "${paths[@]}"
@@ -129,18 +172,50 @@ jobs:
             echo "engine-path=$engine"
             echo "engine-env-inherited=unset"
             echo "standalone-env-inherited=unset"
-            echo "source-patch=none"
+            echo "asset-commit=$ASSETS_SHA"
+            echo "source-patch=diagnostic-only; no upstream production PR"
+            cat /driver/SHA256SUMS
           } >> /out/provenance.txt
+          # Apply only the four audited patches, in order; no optional JSON build.
+          for patch in FRESH-SHARED-WIRE-NOT-FOR-PR.patch offline-rich-export-seed.patch rich-offline-observe-only.patch rich-safe-destination-debug-only.patch; do
+            git apply --check "/driver/$patch"
+            git apply "/driver/$patch"
+          done
+          # Exact nine modified tracked paths + one new source, no other changes.
+          cat > /tmp/expected-tracked <<'FILES'
+          packages/ChatExportUI/Sources/ChatExport/ChatExportHtmlWriter.swift
+          packages/ChatExportUI/Sources/ChatExport/ChatExportManager.swift
+          packages/ChatExportUI/Sources/ChatExportUI/ChatExportLoomScreens.swift
+          packages/TelegramHelpers/Sources/TelegramHelpers/OfflineAccountMessages.swift
+          packages/TelegramHelpers/Sources/TelegramHelpers/OfflineAccountSeed.swift
+          packages/TelegramRust/Sources/CTelegramRust/telegram_rust.h
+          rust/app/src/lib.rs
+          rust/export-text/src/instant_page.rs
+          rust/export-text/src/lib.rs
+          FILES
+          sort -o /tmp/expected-tracked /tmp/expected-tracked
+          printf '%s\n' rust/app/src/export_rich_page.rs > /tmp/expected-new
+          verify_sources() {
+            git diff --name-only --ignore-submodules=all HEAD | LC_ALL=C sort | diff -u /tmp/expected-tracked -
+            git ls-files --others --exclude-standard | LC_ALL=C sort | diff -u /tmp/expected-new -
+            git diff --cached --exit-code --ignore-submodules=all
+            { git diff --name-only --ignore-submodules=all HEAD; git ls-files --others --exclude-standard; } |
+              LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done
+          }
+          verify_sources > /out/patched-source-SHA256SUMS
           python3 -B tools/package-app/package.py \
             --tree packages/TelegramHost --configuration debug /out/Telegram-linux-x86_64
           test -d "$engine"
           test -s /out/Telegram-linux-x86_64.tar.gz
-          git diff --exit-code --ignore-submodules=all
+          verify_sources > /tmp/patched-source-after
+          cmp /out/patched-source-SHA256SUMS /tmp/patched-source-after
           test -s /src/rust/app/build/libloom_bridge.a
-          nm -g --defined-only /src/rust/app/build/libloom_bridge.a > /out/bridge-symbols.txt
-          for symbol in loom_bridge_read telegram_picture_reduction_tile telegram_png_encode telegram_jpeg_photo_fits telegram_jpeg_photo_start; do
-            grep -E "[[:space:]]$symbol$" /out/bridge-symbols.txt
-          done
+          nm -g --defined-only /src/rust/app/build/libloom_bridge.a > /tmp/bridge-symbols
+          for symbol in loom_bridge_read telegram_export_rich_page; do
+            grep -E "[[:space:]]$symbol$" /tmp/bridge-symbols
+          done > /out/bridge-symbols.txt
+          test -x /out/Telegram-linux-x86_64/Telegram
+          sha256sum /out/Telegram-linux-x86_64/Telegram /out/Telegram-linux-x86_64.tar.gz >> /out/provenance.txt
           for helper in CallAudioService CallPartsService CallVideoService DocumentService ImageDecodeService; do
             test -x "/out/Telegram-linux-x86_64/$helper"
             printf '%s: ' "$helper"
@@ -150,80 +225,67 @@ jobs:
           du -sh "$engine" /src/packages/TelegramHost/.build /out/Telegram-linux-x86_64
           BUILD
 
-      - name: Seal reusable package before smoke test
+      - name: Actual Rich export UI (invented account, no network)
         shell: bash
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/loom-release"
-          sha256sum Telegram-linux-x86_64.tar.gz provenance.txt submodules.txt image-id.txt bridge-symbols.txt > SHA256SUMS
-          sha256sum -c SHA256SUMS
+          docker run --rm --network none --read-only --security-opt=no-new-privileges \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=2g --tmpfs /run:rw,nosuid,nodev \
+            -v "$RUNNER_TEMP/loom-release/Telegram-linux-x86_64:/app/Telegram-linux-x86_64:ro" \
+            -v "$RUNNER_TEMP/rich-driver:/driver:ro" \
+            -v "$RUNNER_TEMP/loom-smoke:/evidence" \
+            loom-offline-sample:ci python3 -B /driver/rich-candidate-driver.py
 
-      - name: Preserve reusable Debug package
-        uses: actions/upload-artifact@v4
-        with:
-          name: telegram-linux-debug-${{ env.TELEGRAM_SHA }}
-          path: |
-            ${{ runner.temp }}/loom-release/Telegram-linux-x86_64.tar.gz
-            ${{ runner.temp }}/loom-release/provenance.txt
-            ${{ runner.temp }}/loom-release/submodules.txt
-            ${{ runner.temp }}/loom-release/image-id.txt
-            ${{ runner.temp }}/loom-release/bridge-symbols.txt
-            ${{ runner.temp }}/loom-release/SHA256SUMS
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-
-      - name: Smoke-test packaged app with an invented account and no network
+      - name: Verify and seal only allowlisted synthetic evidence
+        id: seal
+        if: always()
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm -i --network none --security-opt=no-new-privileges \
-            -v "$RUNNER_TEMP/loom-release:/package:ro" \
-            -v "$RUNNER_TEMP/loom-smoke:/result" \
-            loom-offline-sample:ci bash -s <<'SMOKE'
-          set -euo pipefail
-          # Entire HOME/account/seed is throwaway and never uploaded.
-          private="$(mktemp -d)"
-          (cd /package && sha256sum -c SHA256SUMS)
-          tar -xzf /package/Telegram-linux-x86_64.tar.gz -C "$private"
-          export HOME="$private/home" XDG_CONFIG_HOME="$private/config" XDG_DATA_HOME="$private/data"
-          export XDG_CACHE_HOME="$private/cache" XDG_RUNTIME_DIR="$private/runtime"
-          mkdir -m 700 -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR" \
-            "$private/account" "$private/seed"
-          export TG_OFFLINE_SEED_MESSAGES=1
-          timeout 90s xvfb-run -a -s '-screen 0 1280x800x24' dbus-run-session -- \
-            "$private/Telegram-linux-x86_64/Telegram" --root "$private/account" --sample "$private/seed" \
-            --day --size 900x640 --open settings.network_usage --wait 2 \
-            --shot /result/sample.png --tree /result/sample-tree.json
+          mkdir -p "$RUNNER_TEMP/rich-safe-evidence"
           python3 - <<'PY'
-          import json
           from pathlib import Path
-          png = Path("/result/sample.png")
-          assert png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"), "no valid PNG screenshot"
-          tree = json.loads(Path("/result/sample-tree.json").read_text())
-          def has_reset(x):
-              if isinstance(x, dict):
-                  return x.get("id") == "reset" or any(has_reset(v) for v in x.values())
-              return isinstance(x, list) and any(has_reset(v) for v in x)
-          assert has_reset(tree), "Network Usage page's Reset control not present"
+          import os, re, shutil, json, stat, hashlib
+          root=Path(os.environ['RUNNER_TEMP'])
+          output=root/'rich-safe-evidence'
+          for directory, names in (
+              ('loom-release', ('provenance.txt','submodules.txt','image-id.txt','bridge-symbols.txt','patched-source-SHA256SUMS')),
+              ('loom-smoke', ('report.json','messages.html'))):
+              src=root/directory
+              for name in names:
+                  p=src/name
+                  if not p.exists(): continue
+                  assert p.is_file() and not p.is_symlink() and p.stat().st_size<=8*1024*1024
+                  if name=='messages.html':
+                      report=json.loads((src/'report.json').read_text())
+                      assert report.get('classification')=='CANDIDATE_ACTUAL_RUST_HTML_CONFIRMED'
+                  shutil.copyfile(p,output/name)
+          src=root/'loom-smoke'
+          stages=('01-seeded','02-chat','03-more','04-export-form','05-no-media','06-plain-html','07-export-result')
+          for stage in stages:
+              for ext in ('.png','.log'):
+                  p=src/(stage+ext)
+                  if not p.exists(): continue
+                  assert p.is_file() and not p.is_symlink() and 0<=p.stat().st_size<=8*1024*1024
+                  if ext=='.png': assert p.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+                  if ext=='.log':
+                      allowed=r'RichExportFixture: seeded invented peer with 2 rich messages|RichExportDiagnostic: (?:rust answer|fallback) mode=[012] complete=[01]|RichExportDiagnostic: safe synthetic destination (?:initialized|accepted)|RichExportDiagnostic: unsafe synthetic (?:destination|export options) refused'
+                      assert all(re.fullmatch(allowed,line) for line in p.read_text().splitlines())
+                  shutil.copyfile(p,output/p.name)
+          files=sorted(output.iterdir())
+          assert all(p.is_file() and not p.is_symlink() for p in files)
+          (output/'SHA256SUMS').write_text(''.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name+'\n' for p in files))
           PY
-          SMOKE
+          (cd "$RUNNER_TEMP/rich-safe-evidence" && if [ -s SHA256SUMS ]; then sha256sum --strict -c SHA256SUMS; fi)
+          if [ -f "$RUNNER_TEMP/rich-safe-evidence/messages.html" ]; then
+            python3 -B "$RUNNER_TEMP/rich-driver/verify_candidate.py" "$RUNNER_TEMP/rich-safe-evidence" "$RUNNER_TEMP/rich-safe-evidence/07-export-result.log"
+          fi
 
-      - name: Seal offline smoke evidence
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/loom-smoke"
-          sha256sum sample.png sample-tree.json > SHA256SUMS
-          sha256sum -c SHA256SUMS
-
-      - name: Preserve sample-only evidence
+      - name: Preserve only sanitized diagnostic evidence
+        if: always() && steps.seal.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: telegram-linux-smoke-${{ env.TELEGRAM_SHA }}
-          path: |
-            ${{ runner.temp }}/loom-smoke/sample.png
-            ${{ runner.temp }}/loom-smoke/sample-tree.json
-            ${{ runner.temp }}/loom-smoke/SHA256SUMS
+          name: rich-candidate-diagnostic-${{ env.TELEGRAM_SHA }}
+          path: ${{ runner.temp }}/rich-safe-evidence/
           if-no-files-found: error
           retention-days: 7
