@@ -1,0 +1,1111 @@
+--- a/packages/ChatExportUI/Sources/ChatExport/ChatExportHtmlWriter.swift
++++ b/packages/ChatExportUI/Sources/ChatExport/ChatExportHtmlWriter.swift
+@@ -1,6 +1,7 @@
+ import Foundation
+ import Postbox
+ import TelegramCore
++import TelegramRust
+ 
+ public enum ExportMediaRender {
+     case photo(src: String?, width: Int?, height: Int?)
+@@ -565,120 +566,316 @@
+     }
+ 
+     static func renderInstantPage(_ page: InstantPage, media: (InstantPageBlock) throws -> String) rethrows -> String {
+-        return try richBlocksToHtml(page.blocks, media) + missingEnd(page)
++        return try renderRichPage(page, html: true, text: false, media: media).0
++    }
++
++    static func renderRichPage(_ page: InstantPage, html: Bool, text: Bool, media: (InstantPageBlock) throws -> String) rethrows -> (String, String) {
++        if !html && !text { return ("", "") }
++        if !html, page.blocks.count == 1, case let .paragraph(.plain(s)) = page.blocks[0] { return ("", s) }
++        let mode: UInt8 = html ? (text ? 0 : 1) : 2
++        var recorded: [String] = []
++        var visitor = Visitor(packing: true, mode: mode)
++        _ = try visitor.page(page) { b in
++            let value = try media(b)
++            recorded.append(value)
++            return value
++        }
++        if !visitor.refused, let bytes = try? visitor.packet.answer(telegram_export_rich_page), bytes.count >= 4 {
++            let count = bytes.prefix(4).enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
++            if count <= bytes.count - 4 {
++                return (String(decoding: bytes[4..<4+count], as: UTF8.self), String(decoding: bytes[(4+count)...], as: UTF8.self))
++            }
++        }
++        var index = 0
++        var fallback = Visitor(packing: false, mode: mode)
++        let result = try fallback.page(page) { b in
++            if index < recorded.count { defer { index += 1 }; return recorded[index] }
++            return try media(b)
++        }
++        return (result.html, result.text)
++    }
++
++    private struct Visitor {
++        struct Content {
++            var html = ""
++            var text = ""
++            mutating func append(_ other: Content) {
++                html += other.html
++                if !other.text.isEmpty {
++                    if !text.isEmpty { text += "\n" }
++                    text += other.text
++                }
++            }
++        }
++
++        let packing: Bool
++        let mode: UInt8
++        var packet = ExportText()
++        var probes = [Unicode.Scalar: Bool]()
++        var refused = false
++        var depth = 0
++        var nodes = 1 << 20
++
++        mutating func enter() -> Bool {
++            guard packing else { return true }
++            guard !refused, depth < 128, nodes > 0 else { refused = true; return false }
++            depth += 1
++            nodes -= 1
++            return true
++        }
++
++        mutating func room(_ size: Int) -> Bool {
++            guard packing, !refused else { return false }
++            guard size <= (64 << 20) - packet.bytes.count else { refused = true; return false }
++            return true
++        }
++
++        mutating func word(_ x: UInt8) { if room(1) { packet.put(tag: x) } }
++        mutating func word(_ x: Int32) { if room(4) { packet.put(x) } }
++        mutating func word(_ x: UInt32) { word(Int32(bitPattern: x)) }
++        mutating func flag(_ value: Bool) { word(UInt8(value ? 1 : 0)) }
++        mutating func count(_ n: Int) {
++            guard packing else { return }
++            guard let n = UInt32(exactly: n) else { refused = true; return }
++            word(n)
++        }
++
++        mutating func probe(_ scalar: Unicode.Scalar) {
++            if scalar.value >= 128 && probes[scalar] == nil {
++                probes[scalar] = ("\n" + String(scalar)).replacingOccurrences(of: "\n", with: "X").utf8.first != 88
++            }
++        }
++
++        mutating func string(_ s: String, scan: Bool = true) {
++            guard packing, !refused else { return }
++            if scan {
++                if let first = s.utf8.first, first >= 128, let scalar = s.unicodeScalars.first { probe(scalar) }
++                if s.utf8.contains(10) {
++                    var lf = false
++                    for scalar in s.unicodeScalars {
++                        if lf { probe(scalar) }
++                        lf = scalar.value == 10
++                    }
++                }
++            }
++            guard s.utf8.count <= (64 << 20) - packet.bytes.count - 4 else { refused = true; return }
++            packet.put(s)
++        }
++
++        mutating func optional(_ s: String?) {
++            flag(s != nil)
++            if let s { string(s) }
++        }
++
++        func html(_ value: @autoclosure () -> String) -> String { packing || mode == 2 ? "" : value() }
++        func output(_ h: @autoclosure () -> String, _ t: @autoclosure () -> String) -> Content {
++            Content(html: html(h()), text: packing || mode == 1 ? "" : t())
++        }
++
++        mutating func literal(_ code: UInt8, _ text: String, _ render: (String) -> String) -> String {
++            word(code)
++            string(text)
++            return html(render(text))
++        }
++
++        mutating func styled(_ code: UInt8, _ t: RichText, _ open: String, _ close: String) -> String {
++            word(code)
++            let inner = rich(t)
++            return html(open + inner + close)
++        }
++
++        mutating func link(_ code: UInt8, _ t: RichText, _ wire: String?, _ href: @autoclosure () -> String?) -> String {
++            word(code)
++            let inner = rich(t)
++            if let wire { string(wire) }
++            return html(linkHTML(href(), inner))
++        }
++
++        mutating func rich(_ t: RichText) -> String {
++            guard packing || mode < 2, enter() else { return "" }
++            defer { if packing { depth -= 1 } }
++            switch t {
++            case .empty, .image: word(UInt8(0)); return ""
++            case let .plain(s): return literal(1, s) { richEscape($0).replacingOccurrences(of: "\n", with: "<br>") }
++            case let .formula(s): return literal(2, s) { "<code>\(richEscape($0))</code>" }
++            case let .textCustomEmoji(_, s): return literal(3, s, richEscape)
++            case let .concat(parts):
++                word(UInt8(4)); count(parts.count)
++                var result = ""
++                for part in parts { result += rich(part) }
++                return result
++            case let .bold(t): return styled(5, t, "<strong>", "</strong>")
++            case let .italic(t): return styled(6, t, "<em>", "</em>")
++            case let .underline(t): return styled(7, t, "<u>", "</u>")
++            case let .strikethrough(t): return styled(8, t, "<s>", "</s>")
++            case let .fixed(t): return styled(9, t, "<code>", "</code>")
++            case let .subscript(t): return styled(10, t, "<sub>", "</sub>")
++            case let .superscript(t): return styled(11, t, "<sup>", "</sup>")
++            case let .marked(t): return styled(12, t, "<mark>", "</mark>")
++            case let .textSpoiler(t): return styled(13, t, "<span class=\"spoiler hidden\" onclick=\"ShowSpoiler(this)\"><span>", "</span></span>")
++            case let .url(t, u, _): return link(15, t, u, safeHref(u))
++            case let .email(t, u): return link(16, t, u, "mailto:" + u)
++            case let .phone(t, u): return link(17, t, u, "tel:" + u)
++            case let .textAutoUrl(t):
++                let u = normalizeUrl(t.plainText)
++                return link(15, t, u, safeHref(u))
++            case let .textAutoEmail(t): return link(19, t, nil, "mailto:" + t.plainText)
++            case let .textAutoPhone(t): return link(20, t, nil, "tel:" + t.plainText)
++            case let .anchor(t, _), let .textBankCard(t), let .textTonAddress(t), let .textBotCommand(t), let .textCashtag(t), let .textHashtag(t), let .textMention(t), let .textMentionName(t, _), let .textDate(t, _, _): return rich(t)
++            case let .textButton(button): return rich(button.text)
++            }
++        }
++
++        mutating func caption(_ c: InstantPageCaption) -> Content {
++            let t = rich(c.text), credit = rich(c.credit)
++            return output([t, credit].filter { !$0.isEmpty }.map { "<p class=\"details\">\($0)</p>\n" }.joined(), joinLines([c.text.plainText, c.credit.plainText]))
++        }
++
++        mutating func heading(_ code: UInt8, _ t: RichText, _ level: Int32) -> Content {
++            word(code)
++            let value = rich(t)
++            if code == 5 { word(level) }
++            let n = max(1, min(6, level))
++            return output("<h\(n)>\(value)</h\(n)>\n", t.plainText)
++        }
++
++        mutating func blocks(_ bs: [InstantPageBlock], _ media: (InstantPageBlock) throws -> String) rethrows -> Content {
++            count(bs.count)
++            var result = Content()
++            for b in bs { result.append(try block(b, media)) }
++            return result
++        }
++
++        mutating func block(_ b: InstantPageBlock, _ media: (InstantPageBlock) throws -> String) rethrows -> Content {
++            guard enter() else { return Content() }
++            defer { if packing { depth -= 1 } }
++            if let c = mediaCaption(b) {
++                word(UInt8(17)); let value = mode == 2 ? "" : try media(b)
++                string(value, scan: false); let cap = caption(c)
++                return output((value.isEmpty ? "" : "<div class=\"clearfix\">\n\(value)</div>\n") + cap.html, cap.text)
++            }
++            switch b {
++            case let .title(t): return heading(1, t, 1)
++            case let .header(t): return heading(2, t, 2)
++            case let .subtitle(t), let .subheader(t): return heading(3, t, 3)
++            case let .kicker(t): return heading(4, t, 4)
++            case let .heading(t, n): return heading(5, t, n)
++            case let .paragraph(t):
++                word(UInt8(6)); let value = rich(t)
++                return output(value.isEmpty ? "" : "<p>\(value)</p>\n", t.plainText)
++            case let .thinking(t), let .footer(t), let .authorDate(t, _):
++                word(UInt8(7)); let value = rich(t)
++                return output(value.isEmpty ? "" : "<p class=\"details\">\(value)</p>\n", t.plainText)
++            case let .preformatted(t, _):
++                word(UInt8(8)); if packing { _ = rich(t) }
++                return output("<pre>\(richEscape(t.plainText))</pre>\n", t.plainText)
++            case let .formula(s):
++                word(UInt8(9)); string(s)
++                return output("<pre>\(richEscape(s))</pre>\n", s)
++            case .divider:
++                word(UInt8(10)); return output("<hr>\n", "")
++            case let .list(items, ordered):
++                word(UInt8(11)); flag(ordered); count(items.count)
++                var result = Content()
++                for (index, item) in items.enumerated() {
++                    let body: Content
++                    switch item {
++                    case .unknown: word(UInt8(0)); continue
++                    case let .text(t, n, c):
++                        word(UInt8(1)); optional(n); word(UInt8(c.map { $0 ? 2 : 1 } ?? 0))
++                        let value = rich(t)
++                        body = output(value, t.plainText)
++                    case let .blocks(bs, n, c):
++                        word(UInt8(2)); optional(n); word(UInt8(c.map { $0 ? 2 : 1 } ?? 0))
++                        body = try blocks(bs, media)
++                    }
++                    if !packing {
++                        let value = ordered ? item.num.flatMap { Int32($0) }.map { " value=\"\($0)\"" } ?? "" : ""
++                        let marker = ordered ? "\(item.num.flatMap { $0.isEmpty ? nil : $0 } ?? "\(index + 1)"). " : "- "
++                        let check = item.checked.map { $0 ? "☑ " : "☐ " } ?? ""
++                        result.append(output("<li\(value)>\(richListPrefix(item.checked))\(body.html)</li>\n", body.text.isEmpty ? "" : marker + check + body.text.replacingOccurrences(of: "\n", with: "\n  ")))
++                    }
++                }
++                let tag = ordered ? "ol" : "ul"
++                return output("<\(tag)>\n\(result.html)</\(tag)>\n", result.text)
++            case let .blockQuote(bs, t, _):
++                word(UInt8(12)); let cap = rich(t), body = try blocks(bs, media)
++                return output("<blockquote>\n\(body.html)\(cap.isEmpty ? "" : "<p class=\"details\">\(cap)</p>\n")</blockquote>\n", joinLines([body.text, t.plainText]))
++            case let .pullQuote(t, c):
++                word(UInt8(13)); let body = rich(t), cap = rich(c)
++                return output("<blockquote>\n<p>\(body)</p>\n\(cap.isEmpty ? "" : "<p class=\"details\">\(cap)</p>\n")</blockquote>\n", joinLines([t.plainText, c.plainText]))
++            case let .table(title, rows, _, _, _):
++                word(UInt8(14)); let titleHtml = rich(title); count(rows.count)
++                var result = output((titleHtml.isEmpty ? "" : "<h4>\(titleHtml)</h4>\n") + "<table>\n", title.plainText)
++                for row in rows {
++                    count(row.cells.count)
++                    var htmlRow = "", textRow = [String]()
++                    for cell in row.cells {
++                        flag(cell.header); word(cell.colspan); word(cell.rowspan); flag(cell.text != nil)
++                        let value = cell.text.map { rich($0) } ?? ""
++                        if !packing {
++                            let tag = cell.header ? "th" : "td"
++                            let cols = cell.colspan > 1 ? " colspan=\"\(cell.colspan)\"" : ""
++                            let rows = cell.rowspan > 1 ? " rowspan=\"\(cell.rowspan)\"" : ""
++                            htmlRow += html("<\(tag)\(cols)\(rows)>\(value)</\(tag)>\n")
++                            if mode != 1 { textRow.append((cell.text?.plainText ?? "").replacingOccurrences(of: "\n", with: " ")) }
++                        }
++                    }
++                    result.append(output("<tr>\n\(htmlRow)</tr>\n", textRow.joined(separator: "\t")))
++                }
++                return output(result.html + "</table>\n", result.text)
++            case let .details(t, bs, open):
++                word(UInt8(15)); flag(open); let title = rich(t), body = try blocks(bs, media)
++                return output("<details\(open ? " open" : "")>\n<summary>\(title)</summary>\n\(body.html)</details>\n", joinLines([t.plainText, body.text]))
++            case let .cover(inner):
++                word(UInt8(16)); return try block(inner, media)
++            case let .collage(bs, c), let .slideshow(bs, c):
++                word(UInt8(18)); let cap = caption(c), body = try blocks(bs, media)
++                return output(body.html + cap.html, joinLines([body.text, cap.text]))
++            case let .webEmbed(u, _, _, c, _, _, _):
++                word(UInt8(19)); optional(u); let cap = caption(c)
++                return output((u.map { "<p>\(richLinkToHtml($0, title: nil))</p>\n" } ?? "") + cap.html, joinLines([u ?? "", cap.text]))
++            case let .postEmbed(u, _, _, a, _, bs, c):
++                word(UInt8(20)); string(u); string(a); let cap = caption(c), body = try blocks(bs, media)
++                return output("<blockquote>\n<p>\(richLinkToHtml(u, title: a))</p>\n\(body.html)\(cap.html)</blockquote>\n", joinLines([a, u, body.text, cap.text]))
++            case let .relatedArticles(t, articles):
++                word(UInt8(21)); let title = rich(t); count(articles.count)
++                for a in articles { string(a.url); optional(a.title) }
++                return output((title.isEmpty ? "" : "<h4>\(title)</h4>\n") + "<ul>\n" + articles.map { "<li>\(richLinkToHtml($0.url, title: $0.title))</li>\n" }.joined() + "</ul>\n", joinLines([t.plainText] + articles.flatMap { [$0.title ?? "", $0.url] }))
++            default: word(UInt8(0)); return Content()
++            }
++        }
++
++        mutating func page(_ page: InstantPage, _ media: (InstantPageBlock) throws -> String) rethrows -> Content {
++            word(mode); flag(page.isComplete)
++            let result = try blocks(page.blocks, media)
++            count(probes.count)
++            for (s, v) in probes { word(s.value); flag(v) }
++            return output(result.html + missingEnd(page), result.text)
++        }
+     }
+ 
+     private static func missingEnd(_ page: InstantPage) -> String {
+         return page.isComplete ? "" : "<p class=\"details\">The app has only the beginning of this message.</p>\n"
+     }
+ 
+-    private static func richCaptionToHtml(_ caption: InstantPageCaption) -> String {
+-        return [caption.text, caption.credit].map { richToHtml($0) }.filter { !$0.isEmpty }.map { "<p class=\"details\">\($0)</p>\n" }.joined()
+-    }
+-
+-    private static func blockquote(_ body: String, caption: RichText) -> String {
+-        let cap = richToHtml(caption)
+-        return "<blockquote>\n\(body)\(cap.isEmpty ? "" : "<p class=\"details\">\(cap)</p>\n")</blockquote>\n"
++
++
++    private static func linkHTML(_ href: String?, _ text: String) -> String {
++        return href.map { "<a href=\"\(escapePlain($0, convertNewlines: false))\">\(text)</a>" } ?? text
+     }
+ 
+     private static func richLinkToHtml(_ url: String, title: String?) -> String {
+         let text = richEscape(title.flatMap { $0.isEmpty ? nil : $0 } ?? url)
+-        return safeHref(url).map { "<a href=\"\(escapePlain($0, convertNewlines: false))\">\(text)</a>" } ?? text
+-    }
+-
+-    private static func richBlocksToHtml(_ blocks: [InstantPageBlock], _ media: (InstantPageBlock) throws -> String) rethrows -> String {
+-        return try blocks.map { try richBlockToHtml($0, media) }.joined()
+-    }
+-
+-    private static func richBlockToHtml(_ block: InstantPageBlock, _ media: (InstantPageBlock) throws -> String) rethrows -> String {
++        return linkHTML(safeHref(url), text)
++    }
++
++
++
++    private static func mediaCaption(_ block: InstantPageBlock) -> InstantPageCaption? {
+         switch block {
+-        case let .title(text):
+-            return "<h1>\(richToHtml(text))</h1>\n"
+-        case let .header(text):
+-            return "<h2>\(richToHtml(text))</h2>\n"
+-        case let .subtitle(text), let .subheader(text):
+-            return "<h3>\(richToHtml(text))</h3>\n"
+-        case let .kicker(text):
+-            return "<h4>\(richToHtml(text))</h4>\n"
+-        case let .heading(text, level):
+-            let clamped = max(1, min(6, Int(level)))
+-            return "<h\(clamped)>\(richToHtml(text))</h\(clamped)>\n"
+-        case let .paragraph(text):
+-            let html = richToHtml(text)
+-            return html.isEmpty ? "" : "<p>\(html)</p>\n"
+-        case let .thinking(text), let .footer(text), let .authorDate(text, _):
+-            let html = richToHtml(text)
+-            return html.isEmpty ? "" : "<p class=\"details\">\(html)</p>\n"
+-        case let .preformatted(text, _):
+-            return "<pre>\(richEscape(text.plainText))</pre>\n"
+-        case let .formula(latex):
+-            return "<pre>\(richEscape(latex))</pre>\n"
+-        case .divider:
+-            return "<hr>\n"
+-        case let .list(items, ordered):
+-            let tag = ordered ? "ol" : "ul"
+-            var inner = ""
+-            for item in items {
+-                let value = ordered ? item.num.flatMap { Int32($0) }.map { " value=\"\($0)\"" } ?? "" : ""
+-                switch item {
+-                case .unknown:
+-                    break
+-                case let .text(text, _, checked):
+-                    inner += "<li\(value)>\(richListPrefix(checked))\(richToHtml(text))</li>\n"
+-                case let .blocks(blocks, _, checked):
+-                    inner += "<li\(value)>\(richListPrefix(checked))\(try richBlocksToHtml(blocks, media))</li>\n"
+-                }
+-            }
+-            return "<\(tag)>\n\(inner)</\(tag)>\n"
+-        case let .blockQuote(blocks, caption, _):
+-            return blockquote(try richBlocksToHtml(blocks, media), caption: caption)
+-        case let .pullQuote(text, caption):
+-            return blockquote("<p>\(richToHtml(text))</p>\n", caption: caption)
+-        case let .table(title, rows, _, _, _):
+-            var html = ""
+-            let heading = richToHtml(title)
+-            if !heading.isEmpty {
+-                html += "<h4>\(heading)</h4>\n"
+-            }
+-            html += "<table>\n"
+-            for row in rows {
+-                html += "<tr>\n"
+-                for cell in row.cells {
+-                    let tag = cell.header ? "th" : "td"
+-                    var attributes = ""
+-                    if cell.colspan > 1 {
+-                        attributes += " colspan=\"\(cell.colspan)\""
+-                    }
+-                    if cell.rowspan > 1 {
+-                        attributes += " rowspan=\"\(cell.rowspan)\""
+-                    }
+-                    let content = cell.text.map { richToHtml($0) } ?? ""
+-                    html += "<\(tag)\(attributes)>\(content)</\(tag)>\n"
+-                }
+-                html += "</tr>\n"
+-            }
+-            html += "</table>\n"
+-            return html
+-        case let .details(title, blocks, expanded):
+-            let open = expanded ? " open" : ""
+-            return "<details\(open)>\n<summary>\(richToHtml(title))</summary>\n\(try richBlocksToHtml(blocks, media))</details>\n"
+-        case let .cover(inner):
+-            return try richBlockToHtml(inner, media)
+-        case let .image(_, caption, _, _, _), let .video(_, caption, _, _, _), let .audio(_, caption), let .document(_, caption), let .map(_, _, _, _, caption):
+-            let html = try media(block)
+-            return (html.isEmpty ? "" : "<div class=\"clearfix\">\n\(html)</div>\n") + richCaptionToHtml(caption)
+-        case let .collage(items, caption), let .slideshow(items, caption):
+-            return try richBlocksToHtml(items, media) + richCaptionToHtml(caption)
+-        case let .webEmbed(url, _, _, caption, _, _, _):
+-            return (url.map { "<p>\(richLinkToHtml($0, title: nil))</p>\n" } ?? "") + richCaptionToHtml(caption)
+-        case let .postEmbed(url, _, _, author, _, blocks, caption):
+-            return "<blockquote>\n<p>\(richLinkToHtml(url, title: author))</p>\n\(try richBlocksToHtml(blocks, media))\(richCaptionToHtml(caption))</blockquote>\n"
+-        case let .relatedArticles(title, articles):
+-            let heading = richToHtml(title)
+-            let links = articles.map { "<li>\(richLinkToHtml($0.url, title: $0.title))</li>\n" }.joined()
+-            return (heading.isEmpty ? "" : "<h4>\(heading)</h4>\n") + "<ul>\n\(links)</ul>\n"
+-        default:
+-            return ""
++        case let .image(_, caption, _, _, _), let .video(_, caption, _, _, _), let .audio(_, caption), let .document(_, caption), let .map(_, _, _, _, caption): return caption
++        default: return nil
+         }
+     }
+ 
+@@ -705,81 +902,21 @@
+     }
+ 
+     static func richCaptionJSON(_ block: InstantPageBlock) -> [String: Any]? {
+-        switch block {
+-        case let .image(_, caption, _, _, _), let .video(_, caption, _, _, _), let .audio(_, caption), let .document(_, caption), let .map(_, _, _, _, caption):
+-            let (text, credit) = (caption.text.plainText, caption.credit.plainText)
+-            return text.isEmpty && credit.isEmpty ? nil : ["text": text, "credit": credit]
+-        default:
+-            return nil
+-        }
++        guard let caption = mediaCaption(block) else { return nil }
++        let (text, credit) = (caption.text.plainText, caption.credit.plainText)
++        return text.isEmpty && credit.isEmpty ? nil : ["text": text, "credit": credit]
+     }
+ 
+     static func instantPageText(_ page: InstantPage) -> String {
+-        return richBlocksToText(page.blocks)
+-    }
+-
+-    private static func richBlocksToText(_ blocks: [InstantPageBlock]) -> String {
+-        return joinLines(blocks.map { richBlockToText($0) })
+-    }
+-
+-    private static func richCaptionToText(_ caption: InstantPageCaption) -> String {
+-        return joinLines([caption.text.plainText, caption.credit.plainText])
+-    }
++        return renderRichPage(page, html: false, text: true, media: { _ in "" }).1
++    }
++
++
+ 
+     private static func joinLines(_ lines: [String]) -> String {
+         return lines.filter { !$0.isEmpty }.joined(separator: "\n")
+     }
+ 
+-    private static func richBlockToText(_ block: InstantPageBlock) -> String {
+-        switch block {
+-        case let .title(text), let .header(text), let .subtitle(text), let .subheader(text), let .kicker(text),
+-             let .heading(text, _), let .paragraph(text), let .thinking(text), let .footer(text),
+-             let .authorDate(text, _), let .preformatted(text, _):
+-            return text.plainText
+-        case let .formula(latex):
+-            return latex
+-        case let .list(items, ordered):
+-            return joinLines(items.enumerated().map { index, item in
+-                let body: String
+-                switch item {
+-                case .unknown:
+-                    return ""
+-                case let .text(text, _, _):
+-                    body = text.plainText
+-                case let .blocks(blocks, _, _):
+-                    body = richBlocksToText(blocks)
+-                }
+-                let number = item.num.flatMap { $0.isEmpty ? nil : $0 } ?? "\(index + 1)"
+-                let marker = ordered ? "\(number). " : "- "
+-                let checkbox = item.checked.map { $0 ? "☑ " : "☐ " } ?? ""
+-                return body.isEmpty ? "" : marker + checkbox + body.replacingOccurrences(of: "\n", with: "\n  ")
+-            })
+-        case let .blockQuote(blocks, caption, _):
+-            return joinLines([richBlocksToText(blocks), caption.plainText])
+-        case let .pullQuote(text, caption):
+-            return joinLines([text.plainText, caption.plainText])
+-        case let .table(title, rows, _, _, _):
+-            return joinLines([title.plainText] + rows.map { row in
+-                row.cells.map { ($0.text?.plainText ?? "").replacingOccurrences(of: "\n", with: " ") }.joined(separator: "\t")
+-            })
+-        case let .details(title, blocks, _):
+-            return joinLines([title.plainText, richBlocksToText(blocks)])
+-        case let .cover(inner):
+-            return richBlockToText(inner)
+-        case let .image(_, caption, _, _, _), let .video(_, caption, _, _, _), let .audio(_, caption), let .document(_, caption), let .map(_, _, _, _, caption):
+-            return richCaptionToText(caption)
+-        case let .collage(items, caption), let .slideshow(items, caption):
+-            return joinLines([richBlocksToText(items), richCaptionToText(caption)])
+-        case let .webEmbed(url, _, _, caption, _, _, _):
+-            return joinLines([url ?? "", richCaptionToText(caption)])
+-        case let .postEmbed(url, _, _, author, _, blocks, caption):
+-            return joinLines([author, url, richBlocksToText(blocks), richCaptionToText(caption)])
+-        case let .relatedArticles(title, articles):
+-            return joinLines([title.plainText] + articles.flatMap { [$0.title ?? "", $0.url] })
+-        default:
+-            return ""
+-        }
+-    }
+ 
+     private static func richListPrefix(_ checked: Bool?) -> String {
+         guard let checked = checked else {
+@@ -788,70 +925,6 @@
+         return checked ? "&#9745; " : "&#9744; "
+     }
+ 
+-    private static func richToHtml(_ text: RichText) -> String {
+-        func link(_ href: String?, _ inner: RichText) -> String {
+-            guard let href else {
+-                return richToHtml(inner)
+-            }
+-            return "<a href=\"\(escapePlain(href, convertNewlines: false))\">\(richToHtml(inner))</a>"
+-        }
+-        switch text {
+-        case .empty:
+-            return ""
+-        case let .plain(string):
+-            return richEscape(string).replacingOccurrences(of: "\n", with: "<br>")
+-        case let .bold(inner):
+-            return "<strong>\(richToHtml(inner))</strong>"
+-        case let .italic(inner):
+-            return "<em>\(richToHtml(inner))</em>"
+-        case let .underline(inner):
+-            return "<u>\(richToHtml(inner))</u>"
+-        case let .strikethrough(inner):
+-            return "<s>\(richToHtml(inner))</s>"
+-        case let .fixed(inner):
+-            return "<code>\(richToHtml(inner))</code>"
+-        case let .url(inner, url, _):
+-            return link(safeHref(url), inner)
+-        case let .textAutoUrl(inner):
+-            return link(safeHref(normalizeUrl(inner.plainText)), inner)
+-        case let .email(inner, email):
+-            return link("mailto:\(email)", inner)
+-        case let .textAutoEmail(inner):
+-            return link("mailto:\(inner.plainText)", inner)
+-        case let .phone(inner, phone):
+-            return link("tel:\(phone)", inner)
+-        case let .textAutoPhone(inner):
+-            return link("tel:\(inner.plainText)", inner)
+-        case let .concat(parts):
+-            return parts.map { richToHtml($0) }.joined()
+-        case let .subscript(inner):
+-            return "<sub>\(richToHtml(inner))</sub>"
+-        case let .superscript(inner):
+-            return "<sup>\(richToHtml(inner))</sup>"
+-        case let .marked(inner):
+-            return "<mark>\(richToHtml(inner))</mark>"
+-        case let .formula(latex):
+-            return "<code>\(richEscape(latex))</code>"
+-        case let .textCustomEmoji(_, alt):
+-            return richEscape(alt)
+-        case let .textSpoiler(inner):
+-            return "<span class=\"spoiler hidden\" onclick=\"ShowSpoiler(this)\"><span>\(richToHtml(inner))</span></span>"
+-        case let .anchor(inner, _),
+-             let .textBankCard(inner),
+-             let .textTonAddress(inner),
+-             let .textBotCommand(inner),
+-             let .textCashtag(inner),
+-             let .textHashtag(inner),
+-             let .textMention(inner),
+-             let .textMentionName(inner, _),
+-             let .textDate(inner, _, _):
+-            return richToHtml(inner)
+-        case let .textButton(button):
+-            return richToHtml(button.text)
+-        default:
+-            return ""
+-        }
+-    }
+ 
+     private static func richEscape(_ string: String) -> String {
+         return ExportHTMLAssets.escape(string, ["&": "&amp;", "<": "&lt;", ">": "&gt;"])
+--- a/packages/ChatExportUI/Sources/ChatExport/ChatExportManager.swift
++++ b/packages/ChatExportUI/Sources/ChatExport/ChatExportManager.swift
+@@ -515,10 +515,13 @@
+         let pageBlocks = page.map { ChatExportHtmlWriter.mediaBlocks($0.blocks) } ?? []
+         let pageMedia = page.map { buildPageMedia($0, blocks: pageBlocks, message: message) } ?? [:]
+         let textHtml: String
++        var pageText: String?
+         if let page {
+-            textHtml = !format.includesHtml ? "" : try ChatExportHtmlWriter.renderInstantPage(page) { block in
++            let result = try ChatExportHtmlWriter.renderRichPage(page, html: format.includesHtml, text: format.includesJson) { block in
+                 try pageRender(block, media: pageMedia).map { try writer.renderMedia($0.media) } ?? ""
+             }
++            textHtml = result.0
++            pageText = format.includesJson ? result.1 : nil
+         } else {
+             textHtml = ChatExportHtmlWriter.renderEntities(text: message.text, entities: message.textEntitiesAttribute?.entities ?? [])
+         }
+@@ -552,7 +555,7 @@
+             try writer.appendMessage(model)
+         }
+         if format.includesJson {
+-            var object = buildMessageJson(message, model: model, media: media, page: page)
++            var object = buildMessageJson(message, model: model, media: media, pageText: pageText)
+             let blocks = pageBlocks.compactMap { block in pageRender(block, media: pageMedia).map { richBlockJson(block, type: $0.type, media: $0.media) } }
+             if let page, !blocks.isEmpty || !page.isComplete {
+                 object["rich_message"] = ["part": !page.isComplete, "blocks": blocks] as [String: Any]
+@@ -919,7 +922,7 @@
+ 
+     // MARK: - JSON message model
+ 
+-    private func buildMessageJson(_ message: Message, model: ExportMessageModel, media: [ExportMediaRender], page: InstantPage?) -> [String: Any] {
++    private func buildMessageJson(_ message: Message, model: ExportMessageModel, media: [ExportMediaRender], pageText: String?) -> [String: Any] {
+         var object: [String: Any] = [:]
+         object["id"] = Int(model.id)
+         object["type"] = "message"
+@@ -947,8 +950,8 @@
+         if model.editedSuffix != nil {
+             object["edited"] = true
+         }
+-        if let page {
+-            object["text"] = ChatExportHtmlWriter.instantPageText(page)
++        if let pageText {
++            object["text"] = pageText
+         } else {
+             object["text"] = message.text
+             let entities = message.textEntitiesAttribute?.entities ?? []
+--- a/rust/app/src/lib.rs
++++ b/rust/app/src/lib.rs
+@@ -13,6 +13,7 @@
+ mod document_text;
+ mod encodings;
+ mod export_archive;
++mod export_rich_page;
+ mod export_text;
+ mod folder_badges;
+ mod frame_pixels;
+--- a/rust/export-text/src/lib.rs
++++ b/rust/export-text/src/lib.rs
+@@ -29,3 +29,6 @@
+ };
+ pub use steps::{EarlierPage, ExportEffect, ExportSelection, ExportState, ExportStep, ExportUpdate, MessageOrder};
+ pub use template::Template;
++
++pub use instant_page::{instant_page_html_with_newlines, instant_page_text_with_newlines};
++pub use telegram_characters::extends_the_last as default_newline_extension;
+--- a/rust/export-text/src/instant_page.rs
++++ b/rust/export-text/src/instant_page.rs
+@@ -107,10 +107,19 @@
+ pub fn instant_page_html<'a>(
+     blocks: &[Block<'a>],
+     is_complete: bool,
++    media: impl FnMut(&Block<'a>) -> String,
++) -> String {
++    instant_page_html_with_newlines(blocks, is_complete, media, &extends_the_last)
++}
++
++pub fn instant_page_html_with_newlines<'a>(
++    blocks: &[Block<'a>],
++    is_complete: bool,
+     mut media: impl FnMut(&Block<'a>) -> String,
++    newline: &dyn Fn(char) -> bool,
+ ) -> String {
+     let mut out = String::new();
+-    blocks_html(blocks, &mut media, &mut out);
++    blocks_html(newline, blocks, &mut media, &mut out);
+     if !is_complete {
+         out.push_str("<p class=\"details\">The app has only the beginning of this message.</p>\n");
+     }
+@@ -118,8 +127,12 @@
+ }
+ 
+ pub fn instant_page_text(blocks: &[Block<'_>]) -> String {
++    instant_page_text_with_newlines(blocks, &extends_the_last)
++}
++
++pub fn instant_page_text_with_newlines(blocks: &[Block<'_>], newline: &dyn Fn(char) -> bool) -> String {
+     let mut out = String::new();
+-    blocks_text(blocks, &mut out);
++    blocks_text(newline, blocks, &mut out);
+     out
+ }
+ 
+@@ -128,10 +141,10 @@
+     out.push_str(std::str::from_utf8(&bytes).unwrap_or_default());
+ }
+ 
+-fn lines(text: &str) -> impl Iterator<Item = &str> {
++fn lines<'a>(newline: &'a dyn Fn(char) -> bool, text: &'a str) -> impl Iterator<Item = &'a str> {
+     let mut start = Some(0);
+     let mut breaks =
+-        text.match_indices('\n').filter(|&(at, _)| !text[at + 1..].chars().next().is_some_and(extends_the_last));
++        text.match_indices('\n').filter(move |&(at, _)| !text[at + 1..].chars().next().is_some_and(newline));
+     std::iter::from_fn(move || {
+         let from = start?;
+         let end = breaks.next().map(|(at, _)| at);
+@@ -140,8 +153,8 @@
+     })
+ }
+ 
+-fn push_joined(out: &mut String, text: &str, between: &str) {
+-    for (at, line) in lines(text).enumerate() {
++fn push_joined(newline: &dyn Fn(char) -> bool, out: &mut String, text: &str, between: &str) {
++    for (at, line) in lines(newline, text).enumerate() {
+         if at > 0 {
+             out.push_str(between);
+         }
+@@ -164,11 +177,11 @@
+     }
+ }
+ 
+-fn rich_html(text: &RichText<'_>, out: &mut String) {
++fn rich_html(newline: &dyn Fn(char) -> bool, text: &RichText<'_>, out: &mut String) {
+     match text {
+         RichText::Empty | RichText::Image => {}
+         RichText::Plain(string) => {
+-            for (at, line) in lines(string).enumerate() {
++            for (at, line) in lines(newline, string).enumerate() {
+                 if at > 0 {
+                     out.push_str("<br>");
+                 }
+@@ -178,20 +191,20 @@
+         RichText::Styled(style, inner) => {
+             let (open, close) = style.tags();
+             out.push_str(open);
+-            rich_html(inner, out);
++            rich_html(newline, inner, out);
+             out.push_str(close);
+         }
+-        RichText::Url { text, url } => link(allowed(url).then_some(url), text, out),
++        RichText::Url { text, url } => link(newline, allowed(url).then_some(url), text, out),
+         RichText::AutoUrl(inner) => {
+             let plain = plain_text(inner);
+             let url = normalized(&plain);
+-            link(allowed(&url).then_some(&url), inner, out);
+-        }
+-        RichText::Email { text, email } => link(Some(&format!("mailto:{email}")), text, out),
+-        RichText::AutoEmail(inner) => link(Some(&format!("mailto:{}", plain_text(inner))), inner, out),
+-        RichText::Phone { text, phone } => link(Some(&format!("tel:{phone}")), text, out),
+-        RichText::AutoPhone(inner) => link(Some(&format!("tel:{}", plain_text(inner))), inner, out),
+-        RichText::Concat(parts) => parts.iter().for_each(|part| rich_html(part, out)),
++            link(newline, allowed(&url).then_some(&url), inner, out);
++        }
++        RichText::Email { text, email } => link(newline, Some(&format!("mailto:{email}")), text, out),
++        RichText::AutoEmail(inner) => link(newline, Some(&format!("mailto:{}", plain_text(inner))), inner, out),
++        RichText::Phone { text, phone } => link(newline, Some(&format!("tel:{phone}")), text, out),
++        RichText::AutoPhone(inner) => link(newline, Some(&format!("tel:{}", plain_text(inner))), inner, out),
++        RichText::Concat(parts) => parts.iter().for_each(|part| rich_html(newline, part, out)),
+         RichText::Formula(latex) => {
+             out.push_str("<code>");
+             put(out, latex, Marks::Rich);
+@@ -201,12 +214,12 @@
+     }
+ }
+ 
+-fn link(href: Option<&str>, inner: &RichText<'_>, out: &mut String) {
+-    let Some(href) = href else { return rich_html(inner, out) };
++fn link(newline: &dyn Fn(char) -> bool, href: Option<&str>, inner: &RichText<'_>, out: &mut String) {
++    let Some(href) = href else { return rich_html(newline, inner, out) };
+     out.push_str("<a href=\"");
+     put(out, href, Marks::Page);
+     out.push_str("\">");
+-    rich_html(inner, out);
++    rich_html(newline, inner, out);
+     out.push_str("</a>");
+ }
+ 
+@@ -231,17 +244,17 @@
+     }
+ }
+ 
+-fn wrapped(out: &mut String, open: &str, text: &RichText<'_>, close: &str) {
++fn wrapped(newline: &dyn Fn(char) -> bool, out: &mut String, open: &str, text: &RichText<'_>, close: &str) {
+     out.push_str(open);
+-    rich_html(text, out);
++    rich_html(newline, text, out);
+     out.push_str(close);
+ }
+ 
+-fn filled(out: &mut String, open: &str, text: &RichText<'_>, close: &str) {
++fn filled(newline: &dyn Fn(char) -> bool, out: &mut String, open: &str, text: &RichText<'_>, close: &str) {
+     let start = out.len();
+     out.push_str(open);
+     let inside = out.len();
+-    rich_html(text, out);
++    rich_html(newline, text, out);
+     if out.len() == inside {
+         out.truncate(start);
+     } else {
+@@ -249,9 +262,9 @@
+     }
+ }
+ 
+-fn caption_html(caption: &Caption<'_>, out: &mut String) {
+-    filled(out, "<p class=\"details\">", &caption.text, "</p>\n");
+-    filled(out, "<p class=\"details\">", &caption.credit, "</p>\n");
++fn caption_html(newline: &dyn Fn(char) -> bool, caption: &Caption<'_>, out: &mut String) {
++    filled(newline, out, "<p class=\"details\">", &caption.text, "</p>\n");
++    filled(newline, out, "<p class=\"details\">", &caption.credit, "</p>\n");
+ }
+ 
+ fn link_html(url: &str, title: Option<&str>, out: &mut String) {
+@@ -276,22 +289,22 @@
+     }
+ }
+ 
+-fn blocks_html<'a>(blocks: &[Block<'a>], media: &mut dyn FnMut(&Block<'a>) -> String, out: &mut String) {
+-    blocks.iter().for_each(|block| block_html(block, media, out));
+-}
+-
+-fn block_html<'a>(block: &Block<'a>, media: &mut dyn FnMut(&Block<'a>) -> String, out: &mut String) {
++fn blocks_html<'a>(newline: &dyn Fn(char) -> bool, blocks: &[Block<'a>], media: &mut dyn FnMut(&Block<'a>) -> String, out: &mut String) {
++    blocks.iter().for_each(|block| block_html(newline, block, media, out));
++}
++
++fn block_html<'a>(newline: &dyn Fn(char) -> bool, block: &Block<'a>, media: &mut dyn FnMut(&Block<'a>) -> String, out: &mut String) {
+     match block {
+-        Block::Title(text) => wrapped(out, "<h1>", text, "</h1>\n"),
+-        Block::Header(text) => wrapped(out, "<h2>", text, "</h2>\n"),
+-        Block::Subheader(text) => wrapped(out, "<h3>", text, "</h3>\n"),
+-        Block::Kicker(text) => wrapped(out, "<h4>", text, "</h4>\n"),
++        Block::Title(text) => wrapped(newline, out, "<h1>", text, "</h1>\n"),
++        Block::Header(text) => wrapped(newline, out, "<h2>", text, "</h2>\n"),
++        Block::Subheader(text) => wrapped(newline, out, "<h3>", text, "</h3>\n"),
++        Block::Kicker(text) => wrapped(newline, out, "<h4>", text, "</h4>\n"),
+         Block::Heading(text, level) => {
+             let level = level.clamp(&1, &6);
+-            wrapped(out, &format!("<h{level}>"), text, &format!("</h{level}>\n"));
+-        }
+-        Block::Paragraph(text) => filled(out, "<p>", text, "</p>\n"),
+-        Block::Note(text) => filled(out, "<p class=\"details\">", text, "</p>\n"),
++            wrapped(newline, out, &format!("<h{level}>"), text, &format!("</h{level}>\n"));
++        }
++        Block::Paragraph(text) => filled(newline, out, "<p>", text, "</p>\n"),
++        Block::Note(text) => filled(newline, out, "<p class=\"details\">", text, "</p>\n"),
+         Block::Preformatted(text) => {
+             out.push_str("<pre>");
+             put(out, &plain_text(text), Marks::Rich);
+@@ -317,8 +330,8 @@
+                 out.push('>');
+                 out.push_str(check_box(item.checked));
+                 match &item.body {
+-                    ItemBody::Text(text) => rich_html(text, out),
+-                    ItemBody::Blocks(blocks) => blocks_html(blocks, media, out),
++                    ItemBody::Text(text) => rich_html(newline, text, out),
++                    ItemBody::Blocks(blocks) => blocks_html(newline, blocks, media, out),
+                     ItemBody::Unknown => {}
+                 }
+                 out.push_str("</li>\n");
+@@ -327,18 +340,18 @@
+         }
+         Block::BlockQuote { blocks, caption } => {
+             out.push_str("<blockquote>\n");
+-            blocks_html(blocks, media, out);
+-            filled(out, "<p class=\"details\">", caption, "</p>\n");
++            blocks_html(newline, blocks, media, out);
++            filled(newline, out, "<p class=\"details\">", caption, "</p>\n");
+             out.push_str("</blockquote>\n");
+         }
+         Block::PullQuote { text, caption } => {
+             out.push_str("<blockquote>\n");
+-            wrapped(out, "<p>", text, "</p>\n");
+-            filled(out, "<p class=\"details\">", caption, "</p>\n");
++            wrapped(newline, out, "<p>", text, "</p>\n");
++            filled(newline, out, "<p class=\"details\">", caption, "</p>\n");
+             out.push_str("</blockquote>\n");
+         }
+         Block::Table { title, rows } => {
+-            filled(out, "<h4>", title, "</h4>\n");
++            filled(newline, out, "<h4>", title, "</h4>\n");
+             out.push_str("<table>\n");
+             for row in rows {
+                 out.push_str("<tr>\n");
+@@ -353,7 +366,7 @@
+                     }
+                     out.push('>');
+                     if let Some(text) = &cell.text {
+-                        rich_html(text, out);
++                        rich_html(newline, text, out);
+                     }
+                     out.extend(["</", tag, ">\n"]);
+                 }
+@@ -363,21 +376,21 @@
+         }
+         Block::Expandable { title, blocks, is_expanded } => {
+             out.push_str(if *is_expanded { "<details open>\n" } else { "<details>\n" });
+-            wrapped(out, "<summary>", title, "</summary>\n");
+-            blocks_html(blocks, media, out);
++            wrapped(newline, out, "<summary>", title, "</summary>\n");
++            blocks_html(newline, blocks, media, out);
+             out.push_str("</details>\n");
+         }
+-        Block::Cover(inner) => block_html(inner, media, out),
++        Block::Cover(inner) => block_html(newline, inner, media, out),
+         Block::Media(caption) => {
+             let html = media(block);
+             if !html.is_empty() {
+                 out.extend(["<div class=\"clearfix\">\n", &html, "</div>\n"]);
+             }
+-            caption_html(caption, out);
++            caption_html(newline, caption, out);
+         }
+         Block::Collage { items, caption } => {
+-            blocks_html(items, media, out);
+-            caption_html(caption, out);
++            blocks_html(newline, items, media, out);
++            caption_html(newline, caption, out);
+         }
+         Block::WebEmbed { url, caption } => {
+             if let Some(url) = url {
+@@ -385,18 +398,18 @@
+                 link_html(url, None, out);
+                 out.push_str("</p>\n");
+             }
+-            caption_html(caption, out);
++            caption_html(newline, caption, out);
+         }
+         Block::PostEmbed { url, author, blocks, caption } => {
+             out.push_str("<blockquote>\n<p>");
+             link_html(url, Some(author), out);
+             out.push_str("</p>\n");
+-            blocks_html(blocks, media, out);
+-            caption_html(caption, out);
++            blocks_html(newline, blocks, media, out);
++            caption_html(newline, caption, out);
+             out.push_str("</blockquote>\n");
+         }
+         Block::RelatedArticles { title, articles } => {
+-            filled(out, "<h4>", title, "</h4>\n");
++            filled(newline, out, "<h4>", title, "</h4>\n");
+             out.push_str("<ul>\n");
+             for article in articles {
+                 out.push_str("<li>");
+@@ -421,10 +434,10 @@
+     }
+ }
+ 
+-fn blocks_text(blocks: &[Block<'_>], out: &mut String) {
++fn blocks_text(newline: &dyn Fn(char) -> bool, blocks: &[Block<'_>], out: &mut String) {
+     let start = out.len();
+     for block in blocks {
+-        line(out, start, |out| block_text(block, out));
++        line(out, start, |out| block_text(newline, block, out));
+     }
+ }
+ 
+@@ -434,7 +447,7 @@
+     line(out, start, |out| add_plain(&caption.credit, out));
+ }
+ 
+-fn block_text(block: &Block<'_>, out: &mut String) {
++fn block_text(newline: &dyn Fn(char) -> bool, block: &Block<'_>, out: &mut String) {
+     let start = out.len();
+     match block {
+         Block::Title(text)
+@@ -451,7 +464,7 @@
+                 let body = match &item.body {
+                     ItemBody::Unknown => continue,
+                     ItemBody::Text(text) => plain_text(text),
+-                    ItemBody::Blocks(blocks) => instant_page_text(blocks),
++                    ItemBody::Blocks(blocks) => instant_page_text_with_newlines(blocks, newline),
+                 };
+                 if body.is_empty() {
+                     continue;
+@@ -471,12 +484,12 @@
+                         Some(true) => "☑ ",
+                         Some(false) => "☐ ",
+                     });
+-                    push_joined(out, &body, "\n  ");
++                    push_joined(newline, out, &body, "\n  ");
+                 });
+             }
+         }
+         Block::BlockQuote { blocks, caption } => {
+-            line(out, start, |out| blocks_text(blocks, out));
++            line(out, start, |out| blocks_text(newline, blocks, out));
+             line(out, start, |out| add_plain(caption, out));
+         }
+         Block::PullQuote { text, caption } => {
+@@ -492,7 +505,7 @@
+                             out.push('\t');
+                         }
+                         if let Some(text) = &cell.text {
+-                            push_joined(out, &plain_text(text), " ");
++                            push_joined(newline, out, &plain_text(text), " ");
+                         }
+                     }
+                 });
+@@ -500,12 +513,12 @@
+         }
+         Block::Expandable { title, blocks, .. } => {
+             line(out, start, |out| add_plain(title, out));
+-            line(out, start, |out| blocks_text(blocks, out));
+-        }
+-        Block::Cover(inner) => block_text(inner, out),
++            line(out, start, |out| blocks_text(newline, blocks, out));
++        }
++        Block::Cover(inner) => block_text(newline, inner, out),
+         Block::Media(caption) => caption_text(caption, out),
+         Block::Collage { items, caption } => {
+-            line(out, start, |out| blocks_text(items, out));
++            line(out, start, |out| blocks_text(newline, items, out));
+             line(out, start, |out| caption_text(caption, out));
+         }
+         Block::WebEmbed { url, caption } => {
+@@ -515,7 +528,7 @@
+         Block::PostEmbed { url, author, blocks, caption } => {
+             line(out, start, |out| out.push_str(author));
+             line(out, start, |out| out.push_str(url));
+-            line(out, start, |out| blocks_text(blocks, out));
++            line(out, start, |out| blocks_text(newline, blocks, out));
+             line(out, start, |out| caption_text(caption, out));
+         }
+         Block::RelatedArticles { title, articles } => {
+@@ -528,3 +541,4 @@
+         Block::Divider | Block::Other => {}
+     }
+ }
++
+--- a/packages/TelegramRust/Sources/CTelegramRust/telegram_rust.h
++++ b/packages/TelegramRust/Sources/CTelegramRust/telegram_rust.h
+@@ -335,6 +335,7 @@
+ TELEGRAM_RUST_ANSWER(telegram_export_overview);
+ TELEGRAM_RUST_ANSWER(telegram_export_json_open);
+ TELEGRAM_RUST_ANSWER(telegram_export_json_write);
++TELEGRAM_RUST_ANSWER(telegram_export_rich_page);
+ 
+ TELEGRAM_RUST_ANSWER(telegram_text_paste);
+ TELEGRAM_RUST_FILL(telegram_text_paste_self_ref);
+--- /dev/null
++++ b/rust/app/src/export_rich_page.rs
+@@ -0,0 +1,70 @@
++use loom_bridge::{LoomBridgeAnswer, bytes};
++use telegram_export_text::{Article,Block,Caption,Cell,ListItem,ItemBody,RichText,TextStyle,instant_page_html_with_newlines,instant_page_text_with_newlines};
++struct Reader<'a>{bytes:&'a[u8],media:Vec<&'a str>,depth:usize,nodes:usize}
++impl<'a> Reader<'a>{
++ fn take<const N:usize>(&mut self)->Option<[u8;N]>{let(x,r)=self.bytes.split_first_chunk()?;self.bytes=r;Some(*x)}
++ fn byte(&mut self)->Option<u8>{Some(self.take::<1>()?[0])}
++ fn flag(&mut self)->Option<bool>{match self.byte()?{0=>Some(false),1=>Some(true),_=>None}}
++ fn count(&mut self)->Option<usize>{let n=u32::from_le_bytes(self.take()?) as usize;(n<=self.bytes.len()).then_some(n)}
++ fn number(&mut self)->Option<i32>{Some(i32::from_le_bytes(self.take()?))}
++ fn text(&mut self)->Option<&'a str>{let n=self.count()?;let (t,r)=self.bytes.split_at_checked(n)?;self.bytes=r;std::str::from_utf8(t).ok()}
++ fn optional(&mut self)->Option<Option<&'a str>>{Some(if self.flag()?{Some(self.text()?)}else{None})}
++ fn many<T>(&mut self,mut f:impl FnMut(&mut Self)->Option<T>)->Option<Vec<T>>{
++  let n=self.count()?;let mut v=Vec::with_capacity(n.min(32768));for _ in 0..n{v.push(f(self)?)}Some(v)
++ }
++ fn enter<T>(&mut self, f:impl FnOnce(&mut Self)->Option<T>)->Option<T>{
++  if self.depth>=128 || self.nodes==0{return None}
++  self.nodes-=1;self.depth+=1;let r=f(self);self.depth-=1;r
++ }
++ fn rich(&mut self)->Option<RichText<'a>>{self.enter(|s|Some(match s.byte()?{
++   0=>RichText::Empty,1=>RichText::Plain(s.text()?),2=>RichText::Formula(s.text()?),3=>RichText::CustomEmoji(s.text()?),
++   4=>RichText::Concat(s.many(Self::rich)?),
++   k@5..=14=>RichText::Styled([TextStyle::Bold,TextStyle::Italic,TextStyle::Underline,TextStyle::Strikethrough,TextStyle::Fixed,TextStyle::Subscript,TextStyle::Superscript,TextStyle::Marked,TextStyle::Spoiler,TextStyle::Unmarked][k as usize-5],Box::new(s.rich()?)),
++   15=>RichText::Url{text:Box::new(s.rich()?),url:s.text()?},
++   16=>RichText::Email{text:Box::new(s.rich()?),email:s.text()?},
++   17=>RichText::Phone{text:Box::new(s.rich()?),phone:s.text()?},
++   18=>RichText::AutoUrl(Box::new(s.rich()?)),19=>RichText::AutoEmail(Box::new(s.rich()?)),20=>RichText::AutoPhone(Box::new(s.rich()?)),
++   _=>return None
++ }))}
++ fn caption(&mut self)->Option<Caption<'a>>{Some(Caption{text:self.rich()?,credit:self.rich()?})}
++ fn item(&mut self)->Option<ListItem<'a>>{let k=self.byte()?;if k==0{return Some(ListItem{body:ItemBody::Unknown,number:None,checked:None})}let number=self.optional()?;let checked=match self.byte()?{0=>None,1=>Some(false),2=>Some(true),_=>return None};Some(ListItem{body:match k{1=>ItemBody::Text(self.rich()?),2=>ItemBody::Blocks(self.many(Self::block)?),_=>return None},number,checked})}
++ fn cell(&mut self)->Option<Cell<'a>>{Some(Cell{is_header:self.flag()?,colspan:self.number()?,rowspan:self.number()?,text:if self.flag()?{Some(self.rich()?)}else{None}})}
++ fn block(&mut self)->Option<Block<'a>>{self.enter(|s|Some(match s.byte()?{
++  0=>Block::Other,1=>Block::Title(s.rich()?),2=>Block::Header(s.rich()?),3=>Block::Subheader(s.rich()?),4=>Block::Kicker(s.rich()?),
++  5=>Block::Heading(s.rich()?,s.number()?),6=>Block::Paragraph(s.rich()?),7=>Block::Note(s.rich()?),8=>Block::Preformatted(s.rich()?),
++  9=>Block::Formula(s.text()?),10=>Block::Divider,11=>Block::List{is_ordered:s.flag()?,items:s.many(Self::item)?},
++  12=>Block::BlockQuote{caption:s.rich()?,blocks:s.many(Self::block)?},13=>Block::PullQuote{text:s.rich()?,caption:s.rich()?},
++  14=>Block::Table{title:s.rich()?,rows:s.many(|s|s.many(Self::cell))?},
++  15=>Block::Expandable{is_expanded:s.flag()?,title:s.rich()?,blocks:s.many(Self::block)?},16=>Block::Cover(Box::new(s.block()?)),
++  17=>{let reply=s.text()?;s.media.push(reply);Block::Media(s.caption()?)},
++  18=>Block::Collage{caption:s.caption()?,items:s.many(Self::block)?},
++  19=>Block::WebEmbed{url:s.optional()?,caption:s.caption()?},
++  20=>Block::PostEmbed{url:s.text()?,author:s.text()?,caption:s.caption()?,blocks:s.many(Self::block)?},
++  21=>Block::RelatedArticles{title:s.rich()?,articles:s.many(|s|Some(Article{url:s.text()?,title:s.optional()?}))?},
++  _=>return None
++ }))}
++}
++fn render(input:&[u8])->Option<Vec<u8>>{
++ if input.len()>64<<20{return None}
++ let mut r=Reader{bytes:input,media:Vec::new(),depth:0,nodes:1<<20};
++ let mode=r.byte()?;if mode>2{return None}
++ let complete=r.flag()?;
++ let blocks=r.many(Reader::block)?;
++ let rules=r.many(|r|Some((char::from_u32(u32::from_le_bytes(r.take()?))?,r.flag()?)))?;
++ if !r.bytes.is_empty(){return None}
++ let mut replies=r.media.iter();
++ let rules:std::collections::BTreeMap<_,_>=rules.into_iter().collect();
++ let newline=|c|rules.get(&c).copied().unwrap_or_else(||telegram_export_text::default_newline_extension(c));
++ let html=if mode!=2{instant_page_html_with_newlines(&blocks,complete,|_|replies.next().map(|x|(*x).to_owned()).unwrap_or_default(),&newline)}else{String::new()};
++ let text=if mode!=1{instant_page_text_with_newlines(&blocks,&newline)}else{String::new()};
++ if mode!=2&&replies.next().is_some(){return None}
++ let mut output=Vec::with_capacity(html.len()+text.len()+4);
++ output.extend_from_slice(&u32::try_from(html.len()).ok()?.to_le_bytes());output.extend_from_slice(html.as_bytes());output.extend_from_slice(text.as_bytes());
++ Some(output)
++}
++
++pub fn render_page(_: u64, input: &[u8]) -> LoomBridgeAnswer {
++    bytes(|| render(input))
++}
++
++loom_bridge::border! { answer telegram_export_rich_page = render_page; }

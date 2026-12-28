@@ -1,0 +1,56 @@
+--- a/packages/ChatExportUI/Sources/ChatExportUI/ChatExportLoomScreens.swift
++++ b/packages/ChatExportUI/Sources/ChatExportUI/ChatExportLoomScreens.swift
+@@ -66,12 +66,53 @@
+         (self.context, self.peer) = (context, peer)
+     }
+ 
++    // Diagnostic-only destination for the invented Rich Export Lab peer.
++    #if DEBUG && os(Linux)
++    private var isOfflineRichFixture: Bool {
++        ProcessInfo.processInfo.environment["TG_OFFLINE_SEED_RICH_EXPORT"] == "1" && peer.id == PeerId(namespace: Namespaces.Peer.CloudGroup, id: PeerId.Id._internalFromInt64Value(7_770_400))
++    }
++
++    private var offlineRichDestination: String? {
++        let env = ProcessInfo.processInfo.environment
++        guard let home = env["HOME"], let target = env["TG_OFFLINE_RICH_EXPORT_DIR"] else { return nil }
++        let components = home.split(separator: "/")
++        guard components.count == 4, components[0] == "tmp", components[1].hasPrefix("rich-candidate-"),
++              components[2] == "session", components[3] == "home", home.hasPrefix("/tmp/"),
++              target == home + "/Downloads/RichDiagnosticExport" else { return nil }
++        var isDirectory: ObjCBool = false
++        guard FileManager.default.fileExists(atPath: target, isDirectory: &isDirectory), isDirectory.boolValue,
++              URL(fileURLWithPath: home).standardizedFileURL.resolvingSymlinksInPath().path == home,
++              URL(fileURLWithPath: target).standardizedFileURL.resolvingSymlinksInPath().path == target else { return nil }
++        return target
++    }
++    #endif
++
+     public func bind(_ screen: inout LoomScreenConfiguration) {
+         screen.state.merge(ChatExportLoomScreens.initialState) { $1 }
++        #if DEBUG && os(Linux)
++        if isOfflineRichFixture {
++            if let target = offlineRichDestination {
++                screen.state.merge(["folder": .record(["path": .string(target)])]) { $1 }
++                NSLog("RichExportDiagnostic: safe synthetic destination initialized")
++            } else {
++                screen.state.merge(["folder": .record(["path": .string("")])]) { $1 }
++                NSLog("RichExportDiagnostic: unsafe synthetic destination refused")
++            }
++        }
++        #endif
+     }
+ 
+     public func finish(_ result: Value) {
+         guard case let .record(result) = result, let settings = ChatExportLoomScreens.settings(result) else { return }
++        #if DEBUG && os(Linux)
++        if isOfflineRichFixture {
++            guard let target = offlineRichDestination, settings.path == target, !settings.encrypted, settings.mediaTypes.isEmpty else {
++                NSLog("RichExportDiagnostic: unsafe synthetic export options refused")
++                return
++            }
++            NSLog("RichExportDiagnostic: safe synthetic destination accepted")
++        }
++        #endif
+         startChatExport(context: context, peerId: peer.id, peerTitle: peer.chatTitle(for: context.peerId), settings: settings)
+     }
+ }

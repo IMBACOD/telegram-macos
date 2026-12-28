@@ -1,0 +1,18 @@
+--- a/packages/ChatExportUI/Sources/ChatExport/ChatExportHtmlWriter.swift
++++ b/packages/ChatExportUI/Sources/ChatExport/ChatExportHtmlWriter.swift
+@@ -583,9 +583,15 @@
+         if !visitor.refused, let bytes = try? visitor.packet.answer(telegram_export_rich_page), bytes.count >= 4 {
+             let count = bytes.prefix(4).enumerated().reduce(0) { $0 | Int($1.element) << (8 * $1.offset) }
+             if count <= bytes.count - 4 {
++                #if DEBUG
++                if ProcessInfo.processInfo.environment["TG_OFFLINE_SEED_RICH_EXPORT"] == "1" { NSLog("RichExportDiagnostic: rust answer mode=%d complete=%d", Int(mode), page.isComplete ? 1 : 0) }
++                #endif
+                 return (String(decoding: bytes[4..<4+count], as: UTF8.self), String(decoding: bytes[(4+count)...], as: UTF8.self))
+             }
+         }
++        #if DEBUG
++        if ProcessInfo.processInfo.environment["TG_OFFLINE_SEED_RICH_EXPORT"] == "1" { NSLog("RichExportDiagnostic: fallback mode=%d complete=%d", Int(mode), page.isComplete ? 1 : 0) }
++        #endif
+         var index = 0
+         var fallback = Visitor(packing: false, mode: mode)
+         let result = try fallback.page(page) { b in

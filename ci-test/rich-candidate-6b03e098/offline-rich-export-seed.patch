@@ -1,0 +1,60 @@
+diff --git a/packages/TelegramHelpers/Sources/TelegramHelpers/OfflineAccountSeed.swift b/packages/TelegramHelpers/Sources/TelegramHelpers/OfflineAccountSeed.swift
+--- a/packages/TelegramHelpers/Sources/TelegramHelpers/OfflineAccountSeed.swift
++++ b/packages/TelegramHelpers/Sources/TelegramHelpers/OfflineAccountSeed.swift
+@@ -171,6 +171,9 @@
+         populateGroup(transaction: transaction, timestamp: now)
+         populateChannel(transaction: transaction, timestamp: now)
+         populateStickers(transaction: transaction)
++        if ProcessInfo.processInfo.environment["TG_OFFLINE_SEED_RICH_EXPORT"] == "1" {
++            populateRichExportGroup(transaction: transaction)
++        }
+         if ProcessInfo.processInfo.environment["TG_OFFLINE_SEED_MESSAGES"] == "1" {
+             populateMessageGroup(transaction: transaction, timestamp: now)
+         }
+diff --git a/packages/TelegramHelpers/Sources/TelegramHelpers/OfflineAccountMessages.swift b/packages/TelegramHelpers/Sources/TelegramHelpers/OfflineAccountMessages.swift
+--- a/packages/TelegramHelpers/Sources/TelegramHelpers/OfflineAccountMessages.swift
++++ b/packages/TelegramHelpers/Sources/TelegramHelpers/OfflineAccountMessages.swift
+@@ -44,6 +44,43 @@
+         for tag in [nil, .pinned, .photoOrVideo, .photo, .polls, .webPage] as [MessageTags?] {
+             transaction.closeHistoryRange(peerId: id, threadId: nil, namespace: Namespaces.Message.Cloud, space: tag.map { .tag($0) } ?? .everywhere, range: 1 ... Int32.max)
+         }
++    }
++
++    // Disposable offline export fixture; deliberately no server resources.
++    static func populateRichExportGroup(transaction: Transaction) {
++        let id = PeerId(namespace: Namespaces.Peer.CloudGroup, id: PeerId.Id._internalFromInt64Value(7_770_400))
++        let timestamp: Int32 = 1_767_225_600
++        let group = TelegramGroup(id: id, title: "Rich Export Lab", photo: [], participantCount: 3, role: .creator(rank: nil), membership: .Member, flags: [],
++                                  defaultBannedRights: .init(flags: [], untilDate: .max), migrationReference: nil, creationDate: timestamp - 7200, version: 0)
++        transaction.updatePeersInternal([group], update: { _, updated in updated })
++        storeMembers(of: id, about: "Offline rich export parity fixture", transaction: transaction, timestamp: timestamp)
++        transaction.updatePeerChatListInclusion(id, inclusion: .ifHasMessagesOrOneOf(groupId: .root, pinningIndex: nil, minTimestamp: nil))
++
++        func page(_ blocks: [InstantPageBlock], complete: Bool = true) -> InstantPage {
++            InstantPage(blocks: blocks, media: [:], isComplete: complete, rtl: false, url: "", views: nil)
++        }
++        let preview = page([.paragraph(.plain("PARTIAL_PREVIEW_MUST_NOT_EXPORT"))], complete: false)
++        let full = page([
++            .title(.plain("RICH_EXPORT_FULL & <fixture>")),
++            .subtitle(.bold(.plain("Sub"))),
++            .paragraph(.concat([.plain("One "), .italic(.plain("two")), .plain("\n"), .url(text: .plain("safe"), url: "https://example.org/?a=1&b=2", webpageId: nil)])),
++            .preformatted(text: .plain("a < b\n  c"), language: nil),
++            .list(items: [.text(.plain("A"), "5", nil), .blocks([.paragraph(.plain("B"))], "6", nil)], ordered: true),
++            .blockQuote(blocks: [.paragraph(.plain("Quote"))], caption: .plain("Source"), collapsed: nil),
++            .details(title: .plain("More"), blocks: [.paragraph(.plain("Hidden"))], expanded: false),
++            .map(latitude: 55.5, longitude: 37.25, zoom: 10, dimensions: PixelDimensions(width: 10, height: 10), caption: InstantPageCaption(text: .plain("Meet here"), credit: .empty))
++        ])
++        let partial = page([.title(.plain("RICH_EXPORT_INCOMPLETE")), .paragraph(.plain("Beginning only"))], complete: false)
++        let attributes = [RichTextMessageAttribute(instantPage: preview, fullInstantPage: full),
++                          RichTextMessageAttribute(instantPage: partial, fullInstantPage: nil)]
++        let messages = attributes.enumerated().map { index, attribute in
++            StoreMessage(id: MessageId(peerId: id, namespace: Namespaces.Message.Cloud, id: Int32(index + 1)), customStableId: nil, globallyUniqueId: nil, groupingKey: nil, threadId: nil,
++                         timestamp: timestamp + Int32(index * 60), flags: [.Incoming], tags: [], globalTags: [], localTags: [], forwardInfo: nil,
++                         authorId: friendId, text: "", attributes: [attribute], media: [])
++        }
++        _ = transaction.addMessages(messages, location: .UpperHistoryBlock)
++        transaction.closeHistoryRange(peerId: id, threadId: nil, namespace: Namespaces.Message.Cloud, space: .everywhere, range: 1 ... Int32.max)
++        NSLog("RichExportFixture: seeded peer %lld with %d rich messages", id.toInt64(), messages.count)
+     }
+ 
+     private static func linesOfEveryKind(timestamp: Int32) -> [Line] {
