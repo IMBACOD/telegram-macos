@@ -1,0 +1,29 @@
+{
+  "base": {
+    "packages/ChatModeTypes/Sources/ChatModeTypes/ChatInteractionProtocol.swift": "b885f022a25c81d019254e8ee3c00a5a81c1a4c1a30c83b15557f2807ad9e62b",
+    "packages/ChatUI/Sources/ChatUI/ChatMediaSendFlight.swift": "a42f2c26113cb8f2ca273a5acf895a25e40d105e0fcdea0f9dd0f81b0be0d59a",
+    "packages/EntertainmentUI/Sources/EntertainmentUI/PickerMediaSession.swift": "8fbd76927ddcb9a2faee44847c363e709ffddb32332c2cdc8df049e3cb202dee",
+    "packages/EntertainmentUI/Sources/EntertainmentUI/StickerGridMedia.swift": "4ebc762c7c152d53c8f9456ca043b81cf5299afc1e6f93c834b53c20b0b7b2cb",
+    "packages/TelegramMedia/Sources/GIFContainer/GIFContainerView.swift": "829598612ed5817be6fa5ebbcfe4a0864267b43b0aa550fa92b24bcbe850aecc",
+    "packages/TelegramMedia/Sources/GIFContainer/GifPlayerBufferView.swift": "6a7eae89cb059ffbaee45dc13618c8fe08bbf4331ec0284009b144288e53a34b",
+    "packages/TelegramMedia/Sources/GIFContainer/GifPreviewPlaybackLayer.swift": "192d4d69f81872abb70c8bf00faf36a3cde6be148528448aa5291bea23e1a4b3"
+  },
+  "candidate": {
+    "packages/ChatModeTypes/Sources/ChatModeTypes/ChatInteractionProtocol.swift": "c2f821e97162fbf1d8a5271a4881edde98694ddde28462c1be86d2d858c16d36",
+    "packages/ChatUI/Sources/ChatUI/ChatMediaSendFlight.swift": "0f4adb289d5f3fe426eac55a504f507b20228cc6c558d5b336467d4421b2a421",
+    "packages/EntertainmentUI/Sources/EntertainmentUI/PickerMediaSession.swift": "86e56500827007098c5add97495f8e95e67b9bb3f88799fdbce6772466a5219a",
+    "packages/EntertainmentUI/Sources/EntertainmentUI/StickerGridMedia.swift": "a63ac4996d4a2e6eb8eed9e23a7992f5b4c046644ae45b210ce24ad85a3d260a",
+    "packages/TelegramMedia/Sources/GIFContainer/GIFContainerView.swift": null,
+    "packages/TelegramMedia/Sources/GIFContainer/GifPlayerBufferView.swift": null,
+    "packages/TelegramMedia/Sources/GIFContainer/GifPreviewPlaybackLayer.swift": "55b1597ec90e1502fcfd50f7539942d262211ecca7e1bb36361d25b84410ac57"
+  },
+  "v6": {
+    "packages/ChatModeTypes/Sources/ChatModeTypes/ChatInteractionProtocol.swift": "c2f821e97162fbf1d8a5271a4881edde98694ddde28462c1be86d2d858c16d36",
+    "packages/ChatUI/Sources/ChatUI/ChatMediaSendFlight.swift": "0f4adb289d5f3fe426eac55a504f507b20228cc6c558d5b336467d4421b2a421",
+    "packages/EntertainmentUI/Sources/EntertainmentUI/PickerMediaSession.swift": "28fe8fc8afe5eed8fa76e7582082dcaec7b100a86c362c5ea07ce47c61049590",
+    "packages/EntertainmentUI/Sources/EntertainmentUI/StickerGridMedia.swift": "a63ac4996d4a2e6eb8eed9e23a7992f5b4c046644ae45b210ce24ad85a3d260a",
+    "packages/TelegramMedia/Sources/GIFContainer/GIFContainerView.swift": null,
+    "packages/TelegramMedia/Sources/GIFContainer/GifPlayerBufferView.swift": null,
+    "packages/TelegramMedia/Sources/GIFContainer/GifPreviewPlaybackLayer.swift": "7781b85ee57e5e9b62e4906948e20ac2eb507a67894f657a082b998d81a6f87f"
+  }
+}

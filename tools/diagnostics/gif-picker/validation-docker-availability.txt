@@ -1,0 +1,1 @@
+Docker unavailable locally; split security probe NOT run in a Docker container

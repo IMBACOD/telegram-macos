@@ -1,0 +1,22 @@
+PASS fixture hashes and bootstrap zero guard
+PASS 12 synthetic stage rasters + flight source
+REJECTED missing stage
+REJECTED duplicate stage
+REJECTED wrong source
+REJECTED invalid row stride
+REJECTED blank snapshot
+REJECTED truncated bytes
+REJECTED empty flight rect
+PASS synthetic 24 timing rows
+REJECTED missing timing completion
+REJECTED missing timing round
+REJECTED duplicate timing round
+REJECTED impossible elapsed timing
+PASS exact source anchors base profile False
+PASS exact source anchors base profile True
+PASS exact source anchors v6 profile False
+PASS exact source anchors v6 profile True
+PASS exact source anchors candidate profile False
+PASS exact source anchors candidate profile True
+6 staging cases; no Swift build performed
+SYNTHETIC AND SOURCE-ANCHOR GUARDS ONLY; NOT TELEGRAM EXECUTION

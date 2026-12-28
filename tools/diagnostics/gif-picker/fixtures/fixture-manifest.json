@@ -1,0 +1,22 @@
+[
+  {
+    "file": "landscape.mp4",
+    "width": 320,
+    "height": 240,
+    "bytes": 8169,
+    "sha256": "2be607afec924dd9e09e7e3801d720d9ce799086a93bff5f66d8efbef96e4bc7",
+    "decodedFrames": 75,
+    "distinctDecodedFrames": 75,
+    "frame0SHA256": "3064c34cd13803750c40052b070c7e4ceae26cd2806755547db0d08a7ec5b351"
+  },
+  {
+    "file": "portrait.mp4",
+    "width": 240,
+    "height": 320,
+    "bytes": 8109,
+    "sha256": "71f09cd605a5566493c547e5313c5c332fd5d468f43c1b3761f8be7aba73f066",
+    "decodedFrames": 75,
+    "distinctDecodedFrames": 75,
+    "frame0SHA256": "b9f991052b00bb63d53fcc4c51732c5f6b8d12723a11361113c0418a1862e3a4"
+  }
+]

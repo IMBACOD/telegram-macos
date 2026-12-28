@@ -1,0 +1,15 @@
+PASS synthetic structural stock proof with all exact hashes and real-data-shaped logs (NOT actual runtime)
+REJECTED stale runner digest
+REJECTED changed runtime log bytes
+REJECTED wrong source manifest binding
+REJECTED v6 failure not accepted as positive
+PASS v6 synthetic isolated failure preserved without green label
+REJECTED candidate cannot bypass positive gate
+REJECTED shared kit drift
+REJECTED early decoder release
+REJECTED early data release
+REJECTED missing separate release
+PASS synthetic longest-prefix mount selection
+PASS exact source guard for held frames, independent decoder/data release and page-host close
+PASS resume preserves prior logs and stage sequence, no compiler
+SYNTHETIC SPLIT GUARDS ONLY; no actual Docker security or Telegram execution

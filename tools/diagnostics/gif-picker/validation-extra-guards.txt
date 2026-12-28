@@ -1,0 +1,8 @@
+PASS all seven baseline snapshots independently match fresh Git blobs
+PASS offline sample seed exact blob/anchor and duplicate insertion rejection
+PASS synthetic loopback-only net namespace
+REJECT network interface
+REJECT network v4-route
+REJECT network v6-route
+PASS bounded command timeout exit=124, run-state and log SHA retained
+NO SWIFT OR TELEGRAM EXECUTION; source and synthetic guards only
