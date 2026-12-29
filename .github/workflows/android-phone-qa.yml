@@ -97,6 +97,10 @@ jobs:
           s=exact(s,'import Foundation\n\n','import Foundation\n\n#if !os(Windows)\nprivate let readBytes: (Int32, UnsafeMutableRawPointer?, Int) -> Int = read\nprivate let closeFile: (Int32) -> Int32 = close\n#endif\n\n')
           s=exact(s,'Foundation.read(descriptor, &buffer, buffer.count)','readBytes(descriptor, &buffer, buffer.count)')
           p.write_text(exact(s,'Foundation.close(descriptor)','closeFile(descriptor)'))
+          p=app/'packages/ChatExportUI/Sources/ExportArchive/ExportFiles.swift'
+          s=read(p,'6ea4b57e43def9ddb0863e5e01b5c8d94b54fced')
+          s=exact(s,'import WinSDK\n#endif','import WinSDK\n#else\nprivate let exportWriteBytes: (Int32, UnsafeRawPointer?, Int) -> Int = write\n#endif')
+          p.write_text(exact(s,'Foundation.write(handle.fileDescriptor, pending, pending.count)','exportWriteBytes(handle.fileDescriptor, pending, pending.count)'))
           # Linux host uses the portable DocumentPDF product. Leave its manifest unchanged.
           read(app/'packages/DocumentXPC/Package.swift','66e4b9d698f99dbaee3a1d9173a54c151b2cdb35')
           read(app/'packages/ImageDecodeXPC/Package.swift','b9d241036d8d483206630b81094e9e7ef998123b')
@@ -112,7 +116,7 @@ jobs:
           PYQA
           git -C app/packages/Loom diff --check
           git -C app/packages/Loom diff > evidence/qa-loom-overlay.diff
-          git -C app diff -- packages/BoundedInflate/Sources/ZipArchive/ZipFile.swift > evidence/qa-app-overlay.diff
+          git -C app diff -- packages/BoundedInflate/Sources/ZipArchive/ZipFile.swift packages/ChatExportUI/Sources/ExportArchive/ExportFiles.swift > evidence/qa-app-overlay.diff
           printf '%s\n' 'QA only; public renderer approach Anvarmag d10bce887, 87a835078; ZipFile public 7add455dc; our cursor #6614; app DSO integration matches desktop design. No upstream submission or performance claim.' > evidence/overlay-attribution.txt
           cat > app/packages/TelegramHost/Android/build.sh <<'QA_BUILD'
           #!/bin/bash
