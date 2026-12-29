@@ -1,4 +1,4 @@
-name: Android phone QA baseline (offline sample)
+name: Android native cursor regression (QA only)
 on:
   push:
     branches: [qa/android-phone-baseline-20261229]
@@ -6,273 +6,110 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
+  native-cursor:
     if: github.repository == 'IMBACOD/telegram-macos' && github.event.repository.private == false && github.ref == 'refs/heads/qa/android-phone-baseline-20261229'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 70
     env:
       GIT_TERMINAL_PROMPT: '0'
+      RUSTUP_TOOLCHAIN: '1.100.0'
     steps:
-      - name: Prepare evidence
-        run: mkdir -p evidence
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: TelegramMessenger/telegram-macos
-          ref: 1d23b417376c2d29bc65b34c19935726ab181bf2
-          path: app
+          repository: TelegramMessenger/Loom
+          ref: 81bf6cf9dd04e15a1b6cdd3bc814b3ff4fdeeea4
+          path: loom
           persist-credentials: false
           submodules: false
           fetch-depth: 1
-      - name: Pin public source dependencies
+      - name: Install native Android cross-build prerequisites
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git -C app rev-parse HEAD)" = '1d23b417376c2d29bc65b34c19935726ab181bf2'
-          test "$(git -C app rev-parse HEAD:packages/Loom)" = '81bf6cf9dd04e15a1b6cdd3bc814b3ff4fdeeea4'
-          git -C app -c url.https://github.com/.insteadOf=git@github.com: submodule update --init -- packages/Loom third-party/widget-sandbox submodules/tlottie submodules/tg_owt submodules/tgcalls submodules/libprisma submodules/tinyasr submodules/nova third-party/twidget
-          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git app/submodules/telegram-ios
-          git -C app/submodules/telegram-ios checkout --detach 8db26a48fea62d9f5cff6fd73783f1e74fdf487c
-          git -C app/submodules/telegram-ios -c url.https://github.com/.insteadOf=git@github.com: submodule update --init -- third-party/mtproto-engine third-party/td/td
-          test "$(git -C app/packages/Loom rev-parse HEAD)" = '81bf6cf9dd04e15a1b6cdd3bc814b3ff4fdeeea4'
-          test "$(git -C app/submodules/telegram-ios rev-parse HEAD)" = '8db26a48fea62d9f5cff6fd73783f1e74fdf487c'
-          git -C app submodule status > evidence/submodule-pins.log
-          git -C app/submodules/telegram-ios submodule status >> evidence/submodule-pins.log
-          test "$(git -C app hash-object packages/TelegramHost/Android/build.sh)" = 2f44cc32dc57c88af4d9971960c6388a907520df
-          cat > app/packages/TelegramHost/Android/build.sh <<'QA_BUILD'
-          #!/bin/bash
-          set -euo pipefail
-          unset CDPATH
-          here="$(cd "$(dirname "$0")" && pwd)"
-          host="$(dirname "$here")"
-          root="$(cd "$host/../.." && pwd)"
-          loom="$root/packages/Loom/Devkit/android"
-          
-          swift_version=6.4.4-RELEASE
-          case "$(uname -s)" in
-              Darwin)
-                  default_sdk="$HOME/Library/Android/sdk"
-                  default_java=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home
-                  swift_path="$HOME/Library/Developer/Toolchains/swift-$swift_version.xctoolchain/usr/bin:"
-                  sdk_store="$HOME/Library/org.swift.swiftpm/swift-sdks"
-                  ndk_host=darwin-x86_64
-                  default_jobs=(sysctl -n hw.ncpu)
-                  resize=(sips)
-                  ;;
-              Linux)
-                  [[ "$(uname -m)" == x86_64 ]] || { echo "Android NDK r30 requires an x86_64 Linux build host" >&2; exit 1; }
-                  default_sdk="$HOME/Android/Sdk"
-                  if [[ -z "${JAVA_HOME:-}" ]]; then
-                      javac_path="$(command -v javac)" || { echo "Install JDK 21 or set JAVA_HOME" >&2; exit 1; }
-                      default_java="$(dirname "$(dirname "$(readlink -f "$javac_path")")")"
-                  fi
-                  swift_path=""
-                  sdk_store="${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/swiftpm}"
-                  sdk_store="${sdk_store:-$HOME/.swiftpm}/swift-sdks"
-                  ndk_host=linux-x86_64
-                  default_jobs=(getconf _NPROCESSORS_ONLN)
-                  if command -v magick >/dev/null; then
-                      resize=(magick)
-                  elif command -v convert >/dev/null; then
-                      resize=(convert)
-                  else
-                      echo "Install ImageMagick to resize the Android icons" >&2; exit 1
-                  fi
-                  ;;
-              *) echo "Android build hosts supported: macOS and x86_64 Linux" >&2; exit 1 ;;
-          esac
-          
-          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$default_sdk}}"
-          # Swift 6.4's Android runtime uses NDK r30 (including libc++_shared.so).
-          export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/30.0.16248370}"
-          export JAVA_HOME="${JAVA_HOME:-$default_java}"
-          export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-1.100.0}"
-          export PATH="$swift_path$HOME/.cargo/bin:$JAVA_HOME/bin:$ANDROID_HOME/build-tools/36.0.0:$PATH"
-          
-          configuration="${CONFIGURATION:-debug}"
-          scratch="${SCRATCH:-$host/.build/android}"
-          jobs="${JOBS:-$("${default_jobs[@]}")}"
-          [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "JOBS must be a positive integer" >&2; exit 1; }
-          mkdir -p "$scratch"
-          scratch="$(cd "$scratch" && pwd)"
-          
-          platform="$ANDROID_HOME/platforms/android-36/android.jar"
-          ndk="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$ndk_host"
-          sysroot="$ndk/sysroot/usr/lib/aarch64-linux-android"
-          runtime="${SWIFT_RUNTIME:-$sdk_store/swift-${swift_version}_android.artifactbundle/swift-android/swift-resources/usr/lib/swift-aarch64/android}"
-          
-          [[ -x "$JAVA_HOME/bin/javac" ]] || { echo "$JAVA_HOME has no javac; install JDK 21 or set JAVA_HOME" >&2; exit 1; }
-          [[ -f "$platform" ]] || { echo "Install Android platform 36 in $ANDROID_HOME" >&2; exit 1; }
-          [[ -x "$ndk/bin/llvm-readelf" && -x "$ndk/bin/llvm-strip" && -d "$sysroot/28" ]] || { echo "Install Android NDK r30 for $ndk_host in $ANDROID_NDK_HOME" >&2; exit 1; }
-          [[ -f "$runtime/libswiftCore.so" ]] || { echo "Install the matching Swift $swift_version Android SDK or set SWIFT_RUNTIME" >&2; exit 1; }
-          for tool in "${resize[0]}" javac d8 aapt2 zip zipalign keytool apksigner; do
-              command -v "$tool" >/dev/null || { echo "Missing Android build tool: $tool" >&2; exit 1; }
-          done
-          
-          export LOOM_PORTABLE=1
-          export PYTHON="${PYTHON:-$(python3 -c 'import sys; print(sys.executable)')}"
-          export LOOM_ANDROID_HOST="${LOOM_ANDROID_HOST:-$loom/target/aarch64-linux-android/release}"
-          export TELEGRAM_ANDROID_MEDIA_NATIVE="${TELEGRAM_ANDROID_MEDIA_NATIVE:-$scratch/media-native/lib}"
-          products="${PRODUCTS:-}"
-          
-          if [[ "${SKIP_SWIFT:-0}" != 1 ]]; then
-              export TELEGRAM_ENGINE="${ENGINE:-${TELEGRAM_ENGINE:?Stage the engine with tools/engine/stage.py and name its folder in ENGINE}}"
-          fi
-          if [[ -n "${TELEGRAM_ENGINE:-${ENGINE:-}}" ]]; then
-              export TELEGRAM_ENGINE="$(cd "${ENGINE:-$TELEGRAM_ENGINE}" && pwd)"
-              export CLIENT_NATIVE_LIBRARY="$TELEGRAM_ENGINE/native/target/aarch64-linux-android/release"
-          fi
-          build=(swift build --package-path "$host" --scratch-path "$scratch/swift" --swift-sdk "swift-${swift_version}_android" --triple aarch64-unknown-linux-android28 --toolset "$host/Android/toolset.json" -c "$configuration" -Xswiftc -DSAMPLE_ACCOUNT)
-          
-          if [[ "${SKIP_SWIFT:-0}" != 1 ]]; then
-              (cd "$TELEGRAM_ENGINE/native" && cargo ndk -t arm64-v8a --platform 28 build --release --lib -j "$jobs")
-              (cd "$loom" && cargo ndk -t arm64-v8a --platform 28 build --release --locked -p loomhost -j "$jobs")
-              bash "$here/build-media-native.sh" "$(dirname "$TELEGRAM_ANDROID_MEDIA_NATIVE")" android-lottie-helper,android-image-helper
-              "$ndk/bin/aarch64-linux-android28-clang" -std=c11 -Oz -shared -fPIC -fvisibility=hidden \
-                  -Wl,-soname,libMediaContext.so,-z,max-page-size=16384,--no-undefined "$here/media-context.c" -o "$TELEGRAM_ANDROID_MEDIA_NATIVE/libMediaContext.so"
-              "${build[@]}" --product Telegram --jobs "$jobs"
-              "${build[@]}" --product LottieRenderService --jobs "$jobs"
-              "${build[@]}" --product ImageDecodeService --jobs "$jobs"
-          fi
-          if [[ -z "$products" ]]; then products="$("${build[@]}" --show-bin-path)"; fi
-          [[ -f "$products/libTelegram.so" ]] || { echo "$products has no libTelegram.so"; exit 1; }
-          
-          apk="$scratch/apk"
-          rm -rf "$apk"
-          mkdir -p "$apk/lib" "$apk/assets" "$apk/classes" "$apk/icons"
-          
-          python3 -B -I "$root/skins/pack.py" --official
-          python3 -B "$here/pack.py" files --products "$products" --configuration "$configuration" --folder "$apk/app" --archive "$apk/assets/app.tar"
-          python3 -B "$here/pack.py" libraries --readelf "$ndk/bin/llvm-readelf" --system "$sysroot/28" --search "$products" --search "$TELEGRAM_ANDROID_MEDIA_NATIVE" --search "$LOOM_ANDROID_HOST" --search "$runtime" --search "$sysroot" --output "$apk/lib/arm64-v8a" "$LOOM_ANDROID_HOST/libloomhost.so" "$products/libTelegram.so" "$products/libImageDecodeService.so" "$products/libLottieRenderService.so"
-          
-          icon="$root/Telegram-Mac/Assets.xcassets/AppIcon.appiconset/Logo_512.png"
-          for density in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
-              mkdir -p "$apk/icons/mipmap-${density%:*}"
-              target="$apk/icons/mipmap-${density%:*}/icon.png"
-              if [[ "${resize[0]}" == sips ]]; then
-                  sips -Z "${density#*:}" "$icon" --out "$target" > /dev/null
-              else
-                  "${resize[@]}" "$icon" -resize "${density#*:}x${density#*:}" "$target"
-              fi
-          done
-          find "$loom/java" "$here/java" "$root/packages/PlatformIsolation/Android/java" -name '*.java' -print0 | xargs -0 javac --release 11 -Xlint:-options -classpath "$platform" -d "$apk/classes"
-          find "$apk/classes" -name '*.class' -print0 | xargs -0 d8 --min-api 28 --lib "$platform" --output "$apk"
-          aapt2 compile --dir "$here/res" -o "$apk/res.zip"
-          aapt2 compile --dir "$apk/icons" -o "$apk/icons.zip"
-          aapt2 link "$apk/res.zip" "$apk/icons.zip" -I "$platform" --manifest "$here/AndroidManifest.xml" -A "$apk/assets" -0 tar -o "$apk/base.apk"
-          (cd "$apk" && zip -q -0 base.apk classes.dex && zip -q -1 base.apk lib/arm64-v8a/*.so)
-          zipalign -f -p 4 "$apk/base.apk" "$apk/aligned.apk"
-          [[ -f "$scratch/debug.jks" ]] || keytool -genkeypair -keystore "$scratch/debug.jks" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -validity 3650 -dname 'CN=Android Debug'
-          apksigner sign --ks "$scratch/debug.jks" --ks-pass pass:android --out "$scratch/TelegramAndroid.apk" "$apk/aligned.apk"
-          apksigner verify "$scratch/TelegramAndroid.apk"
-          rm -f "$apk/base.apk" "$apk/aligned.apk"
-          echo "$scratch/TelegramAndroid.apk"
-          QA_BUILD
-          bash -n app/packages/TelegramHost/Android/build.sh
-          git -C app diff -- packages/TelegramHost/Android/build.sh > evidence/qa-build-only.diff
-          git -C app rev-parse HEAD > evidence/app-revision.txt
-          git -C app/packages/Loom rev-parse HEAD > evidence/loom-revision.txt
-          git -C app/submodules/telegram-ios rev-parse HEAD > evidence/public-engine-revision.txt
-      - name: Provision official Swift Android SDK and pinned native tools
-        shell: bash
-        run: |
-          set -euo pipefail
-          exec > >(tee evidence/toolchain-install.log) 2>&1
-          test "$(uname -sm)" = "Linux x86_64"
-          # Signed distro prerequisite packages and the actual official Swift archive
-          # verified first in native Gallery run 51960400670. No third-party action.
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates curl git python3 clang-18 lld-18 llvm-18 cmake ninja-build meson nasm gperf make perl pkg-config gcc g++ build-essential unzip zip xz-utils zstd gnupg2 binutils libc6-dev libcurl4-openssl-dev libedit2 libgcc-13-dev libpython3-dev libsqlite3-0 libstdc++-13-dev libxml2-dev libncurses-dev libz3-dev tzdata libasound2-dev libssl-dev libzstd-dev libclang-dev openjdk-21-jdk-headless imagemagick
-          work="$RUNNER_TEMP/telegram-android-tools";mkdir -p "$work/swift" "$work/gnupg";chmod 700 "$work/gnupg"
-          export GNUPGHOME="$work/gnupg"
-          base='https://download.swift.org/swift-6.4.4-release/ubuntu2404/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE-ubuntu24.04.tar.gz'
-          key='52BB7E3DE28A71BE22EC05FFEF80A866B47A981F'
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 2 "$base" -o "$work/swift.tar.gz"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 2 "$base.sig" -o "$work/swift.tar.gz.sig"
-          printf '%s  %s
-          %s  %s
-          ' 'd43c5cd756284117b617ffc7a2bfa262073c2777eb13c26ef5f2fc68b6e28ef6' "$work/swift.tar.gz" 'c108c4bb93bdf810e096484cc5a3a07179ecbf53c825c4d1c059d9dd38926719' "$work/swift.tar.gz.sig" | tee evidence/swift-download.sha256 | sha256sum -c -
-          gpg --batch --keyserver keyserver.ubuntu.com --recv-keys "$key"
-          gpg --batch --status-fd 1 --verify "$work/swift.tar.gz.sig" "$work/swift.tar.gz" | tee evidence/swift-signature.log
-          python3 - <<'PYCODE'
-          from pathlib import Path
-          key='52BB7E3DE28A71BE22EC05FFEF80A866B47A981F';rows=[l.split() for l in Path('evidence/swift-signature.log').read_text().splitlines() if l.startswith('[GNUPG:] VALIDSIG ')]
-          assert len(rows)==1 and (rows[0][2]==key or rows[0][-1]==key)
-          PYCODE
-          tar -xzf "$work/swift.tar.gz" --strip-components=1 -C "$work/swift"
-          rm "$work/swift.tar.gz" "$work/swift.tar.gz.sig"
-          export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
-          export PATH="$work/swift/usr/bin:$JAVA_HOME/bin:$HOME/.cargo/bin:$PATH"
-          swift --version | tee evidence/swift.log;grep -q '^Swift version 6[.]4[.]4' evidence/swift.log
-          "$JAVA_HOME/bin/javac" -version 2>&1 | tee evidence/javac.log
-          # Use the runner's official Android SDK command-line tooling. No license
-          # acceptance or account sign-in is automated: missing acceptance is a blocker.
+          sudo apt-get install -y --no-install-recommends libclang-dev clang cmake ninja-build pkg-config build-essential
           export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           sdkmanager="$(command -v sdkmanager || true)"
           [[ -n "$sdkmanager" ]] || sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          test -x "$sdkmanager"
-          "$sdkmanager" --version | tee evidence/sdkmanager.log
-          "$sdkmanager" --sdk_root="$ANDROID_HOME" --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'platform-tools' </dev/null 2>&1 | tee evidence/android-install.log
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" --install 'ndk;30.0.16248370' </dev/null
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
-          cat "$ANDROID_NDK_HOME/source.properties" | tee evidence/ndk.properties
-          grep -Eq '^Pkg[.]Revision[[:space:]]*=[[:space:]]*30[.]0[.]16248370$' evidence/ndk.properties
-          cat "$ANDROID_HOME/build-tools/36.0.0/source.properties" | tee evidence/build-tools.properties
-          grep -Eq '^Pkg[.]Revision[[:space:]]*=[[:space:]]*36[.]0[.]0$' evidence/build-tools.properties
-          cat "$ANDROID_HOME/platforms/android-36/source.properties" | tee evidence/platform.properties
-          grep -Eq '^AndroidVersion[.]ApiLevel[[:space:]]*=[[:space:]]*36$' evidence/platform.properties
-          export PATH="$ANDROID_HOME/build-tools/36.0.0:$ANDROID_HOME/platform-tools:$PATH"
-          ndk="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
-          sha256sum "$ndk/bin/llvm-readelf" "$ndk/bin/llvm-strip" "$ndk/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$ANDROID_HOME/platforms/android-36/android.jar" "$ANDROID_HOME/build-tools/36.0.0/"{aapt2,d8,apksigner,zipalign} | tee evidence/android-tools.sha256
-          swift sdk install 'https://download.swift.org/swift-6.4.4-release/android-sdk/swift-6.4.4-RELEASE/swift-6.4.4-RELEASE_android.artifactbundle.tar.gz' --checksum 02cbb6152920de71709c135d21e4b6797ee136825f834ed68396246f4a20f770 2>&1 | tee evidence/swift-sdk-install.log
-          swift sdk list | tee evidence/swift-sdk-list.log
-          grep -Fxq 'swift-6.4.4-RELEASE_android' evidence/swift-sdk-list.log
-          runtime_root="${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/swiftpm}";runtime_root="${runtime_root:-$HOME/.swiftpm}/swift-sdks"
-          runtime="$runtime_root/swift-6.4.4-RELEASE_android.artifactbundle/swift-android/swift-resources/usr/lib/swift-aarch64/android"
-          test -f "$runtime/libswiftCore.so";sha256sum "$runtime/libswiftCore.so" | tee evidence/swift-runtime.sha256
-          command -v rustup
+          grep -Eq '^Pkg[.]Revision[[:space:]]*=[[:space:]]*30[.]0[.]16248370$' "$ANDROID_NDK_HOME/source.properties"
+          printf 'ANDROID_NDK_HOME=%s\nANDROID_HOME=%s\n' "$ANDROID_NDK_HOME" "$ANDROID_HOME" >> "$GITHUB_ENV"
           rustup toolchain install 1.100.0 --profile minimal --no-self-update
           rustup target add aarch64-linux-android --toolchain 1.100.0
-          cargo +1.100.0 install cargo-ndk --version 4.1.2 --locked --root "$work/cargo-ndk"
-          export PATH="$work/cargo-ndk/bin:$PATH"
-          rustc +1.100.0 --version | tee evidence/rustc.log
-          cargo +1.100.0 ndk --version | tee evidence/cargo-ndk.log
-          grep -q '^rustc 1[.]100[.]0 ' evidence/rustc.log
-          grep -q '4[.]1[.]2' evidence/cargo-ndk.log
-          # Ensure the build.sh PATH prefix cannot silently choose another cargo-ndk.
-          prod_path="$HOME/.cargo/bin:$JAVA_HOME/bin:$ANDROID_HOME/build-tools/36.0.0:$PATH"
-          actual_ndk="$(PATH="$prod_path" command -v cargo-ndk)"
-          test "$(readlink -f "$actual_ndk")" = "$(readlink -f "$work/cargo-ndk/bin/cargo-ndk")"
-          printf '%s
-          ' "$actual_ndk" > evidence/cargo-ndk-selected.log
-          printf '%s
-          ' "$work/swift/usr/bin" "$JAVA_HOME/bin" "$HOME/.cargo/bin" "$work/cargo-ndk/bin" "$ANDROID_HOME/build-tools/36.0.0" "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
-          printf 'JAVA_HOME=%s
-          ANDROID_HOME=%s
-          ANDROID_NDK_HOME=%s
-          ' "$JAVA_HOME" "$ANDROID_HOME" "$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
-          sha256sum "$(readlink -f "$(command -v swift)")" "$work/cargo-ndk/bin/cargo-ndk" | tee evidence/host-toolchain.sha256
-          uname -a | tee evidence/uname.log;df -h | tee evidence/disk-before.log;free -h | tee evidence/memory-before.log
-      - name: Stage and build offline sample release
+          cargo +1.100.0 install cargo-ndk --version 4.1.2 --locked --root "$RUNNER_TEMP/cargo-ndk"
+          printf '%s\n' "$RUNNER_TEMP/cargo-ndk/bin" >> "$GITHUB_PATH"
+      - name: Apply exact minimal source fix and verify desktop mapping
         shell: bash
         run: |
           set -euo pipefail
-          unset TELEGRAM_API_ID TELEGRAM_API_HASH SAMPLE_ACCOUNT SKIP_SWIFT PRODUCTS SWIFT_RUNTIME LOOM_ANDROID LOOM_HOST_LIBRARY LOOM_PLATFORM_SERVICES CLIENT_CALLS_LIBRARY VOICE_OPUS_LIBRARY
-          python3 -B app/tools/engine/stage.py --jobs 3 "$GITHUB_WORKSPACE/engine" 2>&1 | tee evidence/engine-stage.log
-          scratch="$RUNNER_TEMP/telegram-android-release"
-          CONFIGURATION=release JOBS=3 ENGINE="$GITHUB_WORKSPACE/engine" SCRATCH="$scratch" bash app/packages/TelegramHost/Android/build.sh 2>&1 | tee evidence/release-build.log
-          apk="$scratch/TelegramAndroid.apk"
-          test -s "$apk"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk" | tee evidence/apksigner.log
-          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -p 4 "$apk" | tee evidence/zipalign.log
-          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" | tee evidence/apk-badging.log
-          grep -Fq "package: name='org.telegram.loom.preview'" evidence/apk-badging.log
-          grep -Fxq "native-code: 'arm64-v8a'" evidence/apk-badging.log
-          cp "$apk" evidence/TelegramAndroid.apk
-          sha256sum evidence/TelegramAndroid.apk > evidence/apk.sha256
-          printf '%s\n' 'QA sample build only; not a device result; no user account credentials.' > evidence/scope.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: android-phone-qa-baseline
-          path: evidence/
-          if-no-files-found: error
-          retention-days: 1
+          test "$(git -C loom rev-parse HEAD)" = 81bf6cf9dd04e15a1b6cdd3bc814b3ff4fdeeea4
+          test "$(git -C loom hash-object Devkit/gpui/src/desktop/pointer.rs)" = a2edd47d06dd31d46d314682b592956911a289a5
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('loom/Devkit/gpui/src/desktop/pointer.rs')
+          src=p.read_text()
+          for kind, variant in ((19,"ScrollUpDown"),(20,"ScrollUp"),(21,"ScrollDown")):
+              old=f"        {kind} => CursorStyle::{variant},"
+              assert src.count(old)==1
+              src=src.replace(old, '        #[cfg(not(target_os = "android"))]\n'+old)
+          p.write_text(src)
+          assert "        _ => CursorStyle::Arrow," in src
+          PY
+          git -C loom diff --check
+          git -C loom diff -- Devkit/gpui/src/desktop/pointer.rs
+          # Actual CursorStyle enums from the exact pinned GPUI sources, not invented stubs.
+          curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/TelegramMessenger/gpui/b8cb314f951d0af6695afbded1b4b763563e7b74/crates/gpui/src/platform.rs -o "$RUNNER_TEMP/android-enum.rs"
+          curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/TelegramMessenger/gpui/c6f931bb883ef322298628c2870fe50f75e1fe10/crates/gpui/src/platform.rs -o "$RUNNER_TEMP/desktop-enum.rs"
+          test "$(git hash-object "$RUNNER_TEMP/android-enum.rs")" = 8742a05953cca4684678d034fa7f57b24200c312
+          test "$(git hash-object "$RUNNER_TEMP/desktop-enum.rs")" = 2aae608a08a84c819c56421ea63d40da5dafbb70
+          git -C loom show HEAD:Devkit/gpui/src/desktop/pointer.rs > "$RUNNER_TEMP/stock-pointer.rs"
+          export FIXED_POINTER="$GITHUB_WORKSPACE/loom/Devkit/gpui/src/desktop/pointer.rs"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os,re
+          t=Path(os.environ["RUNNER_TEMP"])
+          def extract(src, start):
+              i=src.index(start)
+              j=src.index("{",i)
+              depth=1
+              k=j+1
+              while depth:
+                  depth+=(src[k]=="{")-(src[k]=="}")
+                  k+=1
+              return src[i:k]
+          for target in ["android","desktop"]:
+              enum=extract((t/f"{target}-enum.rs").read_text(),"pub enum CursorStyle")
+              enum=enum.replace("    #[default]\n","")
+              for version,p in [("stock",t/"stock-pointer.rs"),("fixed",Path(os.environ["FIXED_POINTER"]))]:
+                  style=extract(p.read_text(),"pub fn style(kind: u32) -> CursorStyle")
+                  output="#![allow(dead_code)]\n#[derive(Debug,PartialEq,Eq)]\n"+enum+"\nconst CONCEALED:u32=u32::MAX;\n"+style+"\n"
+                  if target=="desktop":
+                      output+="pub fn main(){ for kind in 0..=23 { println!(\"{}:{:?}\",kind,style(kind)); } println!(\"hidden:{:?}\",style(CONCEALED)); }\n"
+                  (t/f"{target}-{version}.rs").write_text(output)
+          PY
+          # The stock code must fail with exactly the known missing variants under the real target.
+          if rustc +1.100.0 --crate-name qa_cursor --target aarch64-linux-android --crate-type lib --emit metadata "$RUNNER_TEMP/android-stock.rs" -o "$RUNNER_TEMP/stock.rmeta" 2>"$RUNNER_TEMP/stock.err"; then
+              echo 'Unexpectedly compiled stock Android mapping'; exit 1
+          fi
+          cat "$RUNNER_TEMP/stock.err"
+          test "$(grep -c 'error\[E0599\]' "$RUNNER_TEMP/stock.err")" -eq 3
+          for variant in ScrollUpDown ScrollUp ScrollDown; do grep -Fq "$variant" "$RUNNER_TEMP/stock.err"; done
+          rustc +1.100.0 --crate-name qa_cursor --target aarch64-linux-android --crate-type lib --emit metadata "$RUNNER_TEMP/android-fixed.rs" -o "$RUNNER_TEMP/fixed.rmeta"
+          rustc +1.100.0 --crate-name qa_cursor "$RUNNER_TEMP/desktop-stock.rs" -o "$RUNNER_TEMP/desk-stock"
+          rustc +1.100.0 --crate-name qa_cursor "$RUNNER_TEMP/desktop-fixed.rs" -o "$RUNNER_TEMP/desk-fixed"
+          "$RUNNER_TEMP/desk-stock" > "$RUNNER_TEMP/desk-stock.log"
+          "$RUNNER_TEMP/desk-fixed" > "$RUNNER_TEMP/desk-fixed.log"
+          diff -u "$RUNNER_TEMP/desk-stock.log" "$RUNNER_TEMP/desk-fixed.log"
+          cat "$RUNNER_TEMP/desk-fixed.log"
+      - name: Compile real Android loomhost release
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd loom/Devkit/android
+          cargo +1.100.0 ndk -t arm64-v8a --platform 28 build --release --locked -p loomhost -j 3
+          lib=target/aarch64-linux-android/release/libloomhost.so
+          test -s "$lib"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h "$lib"
+          sha256sum "$lib"
+          echo 'Native Android loomhost compile only; no APK, no phone performance or live-app result.'
