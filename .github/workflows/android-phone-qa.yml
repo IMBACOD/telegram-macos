@@ -1,4 +1,4 @@
-name: Android phone QA local compatibility (offline sample)
+name: Android phone QA accepted-fix backport (offline sample)
 on:
   push:
     branches: [qa/android-phone-baseline-20261229]
@@ -38,7 +38,7 @@ jobs:
           git -C app submodule status > evidence/submodule-pins.log
           git -C app/submodules/telegram-ios submodule status >> evidence/submodule-pins.log
           test "$(git -C app hash-object packages/TelegramHost/Android/build.sh)" = 2f44cc32dc57c88af4d9971960c6388a907520df
-          # QA-only overlay; public renderer approach Anvarmag d10bce887 + 87a835078 adapted to pinned source.
+          # QA-only backport to the last compile-tested app/Loom pair. Loom #6885 (407880c7) + #7005 (4e02a590); renderer approach previously verified in run 52615361248.
           # Cursor fix #6614 tested natively; ZIP repair follows public 7add455dc.
           python3 - <<'PYQA'
           from pathlib import Path
@@ -88,7 +88,7 @@ jobs:
               p.write_text(s)
           p=loom/'Sources/LoomUI/Renderer/GlassInput.swift'
           s=read(p,'dc6d3705b9d02cb3d41873192a8d7908baf651bf')
-          p.write_text(exact(s,'#if os(Linux) || os(Windows)','#if os(Linux) || os(Windows) || os(Android)',2))
+          p.write_text(exact(s,'#if os(Linux) || os(Windows)','#if LOOM_PORTABLE && !canImport(CoreText)',2))
           p=loom/'Package.swift'
           s=read(p,'db90d1e7506480aa25d3322260fe7d9c283695b1')
           p.write_text(exact(s,'let omitSwiftEngine = !onAndroid && !demoOnAndroid && (!portableOnly || Context.environment["LOOM_NO_SWIFT_ENGINE"] == "1")','let omitSwiftEngine = !demoOnAndroid && (onAndroid || !portableOnly || Context.environment["LOOM_NO_SWIFT_ENGINE"] == "1")'))
@@ -109,6 +109,7 @@ jobs:
           s=read(p,'3d9f8855ed02e51ce72181871417449b20606988')
           assert (p.parent/'../../../../../rust/app/Cargo.toml').resolve()==(app/'rust/app/Cargo.toml').resolve()
           read(app/'rust/app/Cargo.toml','b5e2b0d1a2b6f1f355dc08b55c69e1f508aad192')
+          s=exact(s,'crate-type = ["cdylib"]','crate-type = ["cdylib", "rlib"]') # #6885
           p.write_text(exact(s,'[dependencies]\n','[dependencies]\ntelegram-rust = { path = "../../../../../rust/app" }\n'))
           p=loom/'Devkit/android/host/src/lib.rs'
           s=read(p,'e894c58fdc4ff5176c9a1158be02c08fe5d377b1')
@@ -117,7 +118,7 @@ jobs:
           git -C app/packages/Loom diff --check
           git -C app/packages/Loom diff > evidence/qa-loom-overlay.diff
           git -C app diff -- packages/BoundedInflate/Sources/ZipArchive/ZipFile.swift packages/ChatExportUI/Sources/ExportArchive/ExportFiles.swift > evidence/qa-app-overlay.diff
-          printf '%s\n' 'QA only; public renderer approach Anvarmag d10bce887, 87a835078; ZipFile public 7add455dc; our cursor #6614; app DSO integration matches desktop design. No upstream submission or performance claim.' > evidence/overlay-attribution.txt
+          printf '%s\n' 'QA only; public accepted Loom #6885 407880c7 and #7005 4e02a590 backported to 81bf6cf9 as applicable (old clipboard ABI intact, newer Painter and dirty-reset edits absent); renderer overlay from prior native build; ZipFile public 7add455dc; our cursor #6614; app DSO integration matches desktop design. Not current upstream, no contest or performance claim.' > evidence/overlay-attribution.txt
           cat > app/packages/TelegramHost/Android/build.sh <<'QA_BUILD'
           #!/bin/bash
           set -euo pipefail
@@ -204,6 +205,24 @@ jobs:
           build=(swift build --package-path "$host" --scratch-path "$scratch/swift" --swift-sdk "swift-${swift_version}_android" --triple aarch64-unknown-linux-android28 --toolset "$host/Android/toolset.json" -c "$configuration" -Xswiftc -DSAMPLE_ACCOUNT)
           
           if [[ "${SKIP_SWIFT:-0}" != 1 ]]; then
+              # The Android SDK also builds and runs a host x86_64 loom-plans tool.
+              # The Android DSO cannot satisfy that native executable's -lloom_bridge.
+              hosttarget=x86_64-unknown-linux-gnu
+              hostrust="$scratch/loom-host-rust"
+              export LOOM_RUST_LIBRARY="$hostrust/$hosttarget/release"
+              (cd "$root/packages/Loom/rust" && cargo +1.100.0 build --release --locked -p loom-bridge --features language-server --target "$hosttarget" --target-dir "$hostrust" -j "$jobs")
+              test -s "$LOOM_RUST_LIBRARY/libloom_bridge.a"
+              nm -g --defined-only "$LOOM_RUST_LIBRARY/libloom_bridge.a" > "$scratch/host-plan-symbols.txt"
+              for symbol in loom_page_compile_plan loom_bridge_free loom_bridge_read; do
+                  awk -v sym="$symbol" '$NF == sym { found = 1 } END { exit !found }' "$scratch/host-plan-symbols.txt"
+              done
+              hostbuild=(swift build --package-path "$root/packages/Loom" --scratch-path "$scratch/loom-host-swift" -c release)
+              "${hostbuild[@]}" --product loom-plans --jobs "$jobs"
+              hostbin="$("${hostbuild[@]}" --show-bin-path)"
+              readelf -h "$hostbin/loom-plans" | grep 'Machine:.*Advanced Micro Devices X86-64'
+              "$hostbin/loom-plans" "$scratch/host-plan-proof" "$root/packages/Loom/Sources/LoomLayoutPlans/Plans/SplitLayout.loom"
+              test -s "$scratch/host-plan-proof/SplitLayout.loomb"
+              echo "Host plan preflight passed"
               (cd "$TELEGRAM_ENGINE/native" && cargo ndk -t arm64-v8a --platform 28 build --release --lib -j "$jobs")
               (cd "$loom" && cargo update --workspace && cargo ndk -t arm64-v8a --platform 28 build --release --locked -p loomhost -j "$jobs")
               "$ndk/bin/llvm-nm" -D --defined-only "$LOOM_ANDROID_HOST/libloomhost.so" | awk '{print $NF}' > "$scratch/host-symbols.txt"
@@ -346,6 +365,8 @@ jobs:
           CONFIGURATION=release JOBS=3 ENGINE="$GITHUB_WORKSPACE/engine" SCRATCH="$scratch" bash app/packages/TelegramHost/Android/build.sh 2>&1 | tee evidence/release-build.log
           git -C app/packages/Loom diff -- Devkit/android/Cargo.lock > evidence/qa-cargo-lock.diff
           cp "$scratch/host-symbols.txt" evidence/host-symbols.txt
+          sha256sum "$scratch/host-plan-proof/SplitLayout.loomb" > evidence/host-plan-proof.sha256
+          printf '%s\n' 'Native x86_64 loom-plans compiled and ran on SplitLayout.loom' > evidence/host-plan-proof.txt
           apk="$scratch/TelegramAndroid.apk"
           test -s "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs "$apk" | tee evidence/apksigner.log
