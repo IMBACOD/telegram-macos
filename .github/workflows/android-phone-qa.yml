@@ -38,6 +38,10 @@ jobs:
           git -C app submodule status > evidence/submodule-pins.log
           git -C app/submodules/telegram-ios submodule status >> evidence/submodule-pins.log
           test "$(git -C app hash-object packages/TelegramHost/Android/build.sh)" = 2f44cc32dc57c88af4d9971960c6388a907520df
+          test "$(git -C app hash-object rust/app/build.sh)" = 5dcb6f081d8eac29217f62aa742107e9acef5135
+          test "$(git -C app hash-object core-xprojects/keep-c-functions.sh)" = 9d4be428d58cc336ba8406defab7b579239f0fd3
+          test "$(git -C app hash-object packages/InputDataUI/Sources/InputDataUI/Loom/input.number.loom)" = c27004d4d5f8672f3c4faffd6627db040986da28
+          test "$(git -C app hash-object packages/LoomTelegram/Sources/LoomTelegram/Resources/TelegramLibraries.json)" = 49ca3bbebcad747a077573f9fadf979cfadb29e5
           # QA-only backport to the last compile-tested app/Loom pair. Loom #6885 (407880c7) + #7005 (4e02a590); renderer approach previously verified in run 52615361248.
           # Cursor fix #6614 tested natively; ZIP repair follows public 7add455dc.
           python3 - <<'PYQA'
@@ -205,16 +209,17 @@ jobs:
           build=(swift build --package-path "$host" --scratch-path "$scratch/swift" --swift-sdk "swift-${swift_version}_android" --triple aarch64-unknown-linux-android28 --toolset "$host/Android/toolset.json" -c "$configuration" -Xswiftc -DSAMPLE_ACCOUNT)
           
           if [[ "${SKIP_SWIFT:-0}" != 1 ]]; then
-              # The Android SDK also builds and runs a host x86_64 loom-plans tool.
-              # The Android DSO cannot satisfy that native executable's -lloom_bridge.
+              # Native host tools need the app archive, not bare Loom or the Android DSO.
               hosttarget=x86_64-unknown-linux-gnu
-              hostrust="$scratch/loom-host-rust"
+              hostrust="$scratch/telegram-host-rust"
               export LOOM_RUST_LIBRARY="$hostrust/$hosttarget/release"
-              (cd "$root/packages/Loom/rust" && cargo +1.100.0 build --release --locked -p loom-bridge --features language-server --target "$hosttarget" --target-dir "$hostrust" -j "$jobs")
+              test "$(cargo +1.100.0 -vV | sed -n 's/^host: //p')" = "$hosttarget"
+              LOOM_DEVELOPER_CLI=1 CARGO_BUILD_TARGET="$hosttarget" CARGO_TARGET_DIR="$hostrust" CARGO_BUILD_JOBS="$jobs" bash "$root/rust/app/build.sh"
               test -s "$LOOM_RUST_LIBRARY/libloom_bridge.a"
-              nm -g --defined-only "$LOOM_RUST_LIBRARY/libloom_bridge.a" > "$scratch/host-plan-symbols.txt"
-              for symbol in loom_page_compile_plan loom_bridge_free loom_bridge_read; do
-                  awk -v sym="$symbol" '$NF == sym { found = 1 } END { exit !found }' "$scratch/host-plan-symbols.txt"
+              readelf -h "$LOOM_RUST_LIBRARY/libloom_bridge.a" | grep 'Machine:.*Advanced Micro Devices X86-64'
+              nm -g --defined-only "$LOOM_RUST_LIBRARY/libloom_bridge.a" | awk 'NF==3 {print $3}' | LC_ALL=C sort -u > "$scratch/host-plan-symbols.txt"
+              for symbol in loom_page_compile_plan loom_bridge_free loom_bridge_read telegram_build_screens telegram_wav_pcm_decode telegram_movie_start telegram_qr_open telegram_encoding_page telegram_screen_examples_scan telegram_screen_examples_index_new telegram_picture_draw telegram_deflate telegram_media_mix_resample_open; do
+                  grep -Fx "$symbol" "$scratch/host-plan-symbols.txt"
               done
               hostbuild=(swift build --package-path "$root/packages/Loom" --scratch-path "$scratch/loom-host-swift" -c release)
               "${hostbuild[@]}" --product loom-plans --jobs "$jobs"
@@ -223,6 +228,16 @@ jobs:
               "$hostbin/loom-plans" "$scratch/host-plan-proof" "$root/packages/Loom/Sources/LoomLayoutPlans/Plans/SplitLayout.loom"
               test -s "$scratch/host-plan-proof/SplitLayout.loomb"
               echo "Host plan preflight passed"
+              screenbuild=(swift build --package-path "$root/packages/LoomTelegram" --scratch-path "$scratch/loom-host-screen-swift" -c release)
+              "${screenbuild[@]}" --product loom-screens --jobs "$jobs"
+              screenbin="$("${screenbuild[@]}" --show-bin-path)"
+              readelf -h "$screenbin/loom-screens" | grep 'Machine:.*Advanced Micro Devices X86-64'
+              mkdir -p "$scratch/host-screen-input" "$scratch/host-screen-output" "$scratch/host-screen-cache"
+              cp "$root/packages/InputDataUI/Sources/InputDataUI/Loom/input.number.loom" "$scratch/host-screen-input/input.number.loom"
+              "$screenbin/loom-screens" "$scratch/host-screen-input" "$scratch/host-screen-output" "$scratch/host-screen-cache" "$root/packages/LoomTelegram/Sources/LoomTelegram/Resources/TelegramLibraries.json"
+              find "$scratch/host-screen-output" -maxdepth 2 -type f -print
+              test -s "$scratch/host-screen-output/input.number.loomb"
+              echo "Host screen preflight passed"
               (cd "$TELEGRAM_ENGINE/native" && cargo ndk -t arm64-v8a --platform 28 build --release --lib -j "$jobs")
               (cd "$loom" && cargo update --workspace && cargo ndk -t arm64-v8a --platform 28 build --release --locked -p loomhost -j "$jobs")
               "$ndk/bin/llvm-nm" -D --defined-only "$LOOM_ANDROID_HOST/libloomhost.so" | awk '{print $NF}' > "$scratch/host-symbols.txt"
@@ -362,7 +377,12 @@ jobs:
           unset TELEGRAM_API_ID TELEGRAM_API_HASH SAMPLE_ACCOUNT SKIP_SWIFT PRODUCTS SWIFT_RUNTIME LOOM_ANDROID LOOM_HOST_LIBRARY LOOM_PLATFORM_SERVICES CLIENT_CALLS_LIBRARY VOICE_OPUS_LIBRARY
           python3 -B app/tools/engine/stage.py --jobs 3 "$GITHUB_WORKSPACE/engine" 2>&1 | tee evidence/engine-stage.log
           scratch="$RUNNER_TEMP/telegram-android-release"
-          CONFIGURATION=release JOBS=3 ENGINE="$GITHUB_WORKSPACE/engine" SCRATCH="$scratch" bash app/packages/TelegramHost/Android/build.sh 2>&1 | tee evidence/release-build.log
+          build_status=0
+          CONFIGURATION=release JOBS=3 ENGINE="$GITHUB_WORKSPACE/engine" SCRATCH="$scratch" bash app/packages/TelegramHost/Android/build.sh 2>&1 | tee evidence/release-build.log || build_status=$?
+          if [[ -s "$scratch/host-plan-symbols.txt" ]]; then cp "$scratch/host-plan-symbols.txt" evidence/host-plan-symbols.txt; fi
+          if [[ -s "$scratch/host-plan-proof/SplitLayout.loomb" ]]; then sha256sum "$scratch/host-plan-proof/SplitLayout.loomb" > evidence/host-plan-proof.sha256; fi
+          if [[ -s "$scratch/host-screen-output/input.number.loomb" ]]; then sha256sum "$scratch/host-screen-output/input.number.loomb" > evidence/host-screen-proof.sha256; fi
+          test "$build_status" = 0
           git -C app/packages/Loom diff -- Devkit/android/Cargo.lock > evidence/qa-cargo-lock.diff
           cp "$scratch/host-symbols.txt" evidence/host-symbols.txt
           sha256sum "$scratch/host-plan-proof/SplitLayout.loomb" > evidence/host-plan-proof.sha256
