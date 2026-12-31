@@ -33,7 +33,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Pin public source graph and validate candidate
         shell: bash
@@ -54,7 +54,8 @@ jobs:
           git -C submodules/telegram-ios checkout --detach ddab7481048eeec8411ffd583d2d51854ec76842
           test "$(git -C submodules/telegram-ios rev-parse HEAD)" = 'ddab7481048eeec8411ffd583d2d51854ec76842'
           git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/td/td
-          python3 scripts/prepare-telegram-api.py
+          # Linux uses tools/engine/stage.py's native SwiftTL generation below;
+          # scripts/prepare-telegram-api.py is Xcode-only (requires xcrun).
           swift --version
           rustc --version
           df -h .
@@ -75,6 +76,8 @@ jobs:
         run: |
           set -euxo pipefail
           python3 -B tools/engine/stage.py --jobs 3 "$PWD/.engine"
+          test -s "$PWD/.engine/cache/api.stamp"
+          test -n "$(find "$PWD/.engine/Sources/TelegramApi" -maxdepth 1 -type f -name 'Api*.swift' -size +0c -print -quit)"
           echo "TELEGRAM_ENGINE=$PWD/.engine" >> "$GITHUB_ENV"
           (cd .engine && cargo build --release --manifest-path native/Cargo.toml)
           bash rust/app/build.sh
