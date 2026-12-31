@@ -1,0 +1,219 @@
+name: Group call invitation presentation native QA
+on:
+  push:
+    branches: [ci/group-call-invite-feedback-9524]
+    paths: ['.github/workflows/group-call-invite-feedback-qa.yml']
+permissions:
+  contents: read
+concurrency:
+  group: group-call-invite-feedback-qa
+  cancel-in-progress: false
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: 'false'
+      CARGO_BUILD_JOBS: '3'
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install Linux build tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git python3 curl ca-certificates build-essential pkg-config libasound2-dev libssl-dev clang-18 lld-18 llvm-18 cmake ninja-build zstd unzip meson nasm gperf make patch perl libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwebkit2gtk-4.1-dev
+          apt-get clean
+          curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
+          echo '20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  /tmp/rustup-init' | sha256sum -c
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.0
+          rm /tmp/rustup-init
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Pin public source graph and validate candidate
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git config --global --add safe.directory "$PWD"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git merge-base --is-ancestor '542b218cda914686376ba06538ca192b9bc24a43' HEAD
+          test "$(git rev-parse '542b218cda914686376ba06538ca192b9bc24a43^')" = '17ddc4a1f8517604c1839eae4332713042c302ec'
+          test "$(git diff --name-only '542b218cda914686376ba06538ca192b9bc24a43' HEAD)" = '.github/workflows/group-call-invite-feedback-qa.yml'
+          git diff --check '17ddc4a1f8517604c1839eae4332713042c302ec' '542b218cda914686376ba06538ca192b9bc24a43'
+          git submodule update --init -- packages/Loom tools/agent-harness submodules/tg_owt submodules/tgcalls
+          git submodule update --init --recursive -- third-party/widget-sandbox
+          test "$(git -C packages/Loom rev-parse HEAD)" = '8ccdb0bb298d1227c2c3226eb81057c8b82c562b'
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          # Official public Linux checkout from packages/TelegramHost/README.md.
+          # The private GitLab gitlink 3424044f... is unavailable on GitHub.
+          git -C submodules/telegram-ios checkout --detach d5a326079a3a64df6dc82495d5d7dfd6c0441492
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = 'd5a326079a3a64df6dc82495d5d7dfd6c0441492'
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/td/td
+          # Linux uses tools/engine/stage.py's native SwiftTL generation below;
+          # scripts/prepare-telegram-api.py is Xcode-only (requires xcrun).
+          swift --version
+          rustc --version
+          df -h .
+      - name: Compare repository lints (unmodified baselines)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          BASE=17ddc4a1f8517604c1839eae4332713042c302ec
+          CANDIDATE=542b218cda914686376ba06538ca192b9bc24a43
+          mapfile -t FILES < <(git diff --name-only "$BASE" "$CANDIDATE")
+          test "${#FILES[@]}" -eq 5
+          function checks() {
+            local label="$1"
+            for lint in lint-deps lint-swift-size lint-portable; do
+              rc=0
+              python3 -B "tools/$lint" --ci > "/tmp/$label-$lint.log" 2>&1 || rc=$?
+              echo "$rc" > "/tmp/$label-$lint.exit"
+              cat "/tmp/$label-$lint.log"
+              echo "$label $lint exit=$rc"
+            done
+          }
+          checks candidate
+          git restore --source="$BASE" -- "${FILES[@]}"
+          checks stock
+          git restore --source="$CANDIDATE" -- "${FILES[@]}"
+          git diff --exit-code "$CANDIDATE" -- "${FILES[@]}"
+          for lint in lint-deps lint-portable; do
+            cmp "/tmp/stock-$lint.log" "/tmp/candidate-$lint.log"
+            cmp "/tmp/stock-$lint.exit" "/tmp/candidate-$lint.exit"
+          done
+          test "$(cat /tmp/stock-lint-swift-size.exit)" = 0
+          test "$(cat /tmp/candidate-lint-swift-size.exit)" = 0
+          test "$(cat /tmp/candidate-lint-portable.exit)" = 0
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          totals = [int(re.search(r'Swift lines: (\d+)', Path(f'/tmp/{label}-lint-swift-size.log').read_text()).group(1)) for label in ('stock','candidate')]
+          assert totals[0] - totals[1] == 24, totals
+          print('lint comparison: dependencies identical, portable identical, Swift total fell by 24', totals)
+          PY
+      - name: Stage and build real engine and Rust bridge
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -B tools/engine/stage.py --jobs 3 "$PWD/.engine"
+          test -s "$PWD/.engine/cache/api.stamp"
+          test -n "$(find "$PWD/.engine/Sources/TelegramApi" -maxdepth 1 -type f -name 'Api*.swift' -size +0c -print -quit)"
+          echo "TELEGRAM_ENGINE=$PWD/.engine" >> "$GITHUB_ENV"
+          (cd .engine && cargo build --release --manifest-path native/Cargo.toml)
+          bash rust/app/build.sh
+      - name: Build real call library
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -B core-xprojects/calls/calls.py core-xprojects/calls/build --jobs 3
+          CALL_LIB="$PWD/core-xprojects/calls/build/x64/lib"
+          test -f "$CALL_LIB/libcall_engine.so"
+          echo "CLIENT_CALLS_LIBRARY=$CALL_LIB" >> "$GITHUB_ENV"
+          echo "VOICE_OPUS_LIBRARY=$(dirname "$CALL_LIB")" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$CALL_LIB:$PWD/.engine/native/target/release:$PWD/rust/app/build" >> "$GITHUB_ENV"
+      - name: Real native document and package tests before and after
+        shell: bash
+        env:
+          TELEGRAM_RUST_STANDALONE: '1'
+        run: |
+          set -euxo pipefail
+          BASE=17ddc4a1f8517604c1839eae4332713042c302ec
+          CANDIDATE=542b218cda914686376ba06538ca192b9bc24a43
+          mapfile -t FILES < <(git diff --name-only "$BASE" "$CANDIDATE")
+          test "${#FILES[@]}" -eq 5
+          test -s "$PWD/rust/app/build/libloom_bridge.a"
+          swift package --manifest-cache none --package-path packages/GroupCallScreenUI dump-package > /tmp/GroupCallScreenUI-manifest.json
+          python3 -c 'import json; d=json.load(open("/tmp/GroupCallScreenUI-manifest.json")); assert "GroupCallScreenUITests" in [t["name"] for t in d["targets"]]'
+          cargo fetch --locked --manifest-path packages/Loom/rust/cli/Cargo.toml
+          function verify() {
+            local label="$1"
+            local result=0
+            echo "=== $label GROUP CALL PACKAGE TESTS ==="
+            (swift test --package-path packages/GroupCallScreenUI --scratch-path "$PWD/.build/call-family" --manifest-cache none --disable-build-manifest-caching --jobs 3 2>&1 | tee "/tmp/$label-group-package.log") || result=1
+            echo "$result" > "/tmp/$label-package.exit"
+            echo "=== $label GROUP CALL DOCUMENT TESTS ==="
+            result=0
+            (tools/loom/loom test calls.groupcall --repo . 2>&1 | tee "/tmp/$label-group-document.log") || result=1
+            echo "$result" > "/tmp/$label-document.exit"
+          }
+          git restore --source="$BASE" -- "${FILES[@]}"
+          git diff --exit-code "$BASE" -- "${FILES[@]}"
+          verify stock
+          git restore --source="$CANDIDATE" -- "${FILES[@]}"
+          git diff --exit-code "$CANDIDATE" -- "${FILES[@]}"
+          verify candidate
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          def passed(label):
+              s=Path(f'/tmp/{label}-group-package.log').read_text(errors='replace')
+              return set(re.findall(r"Test Case '([^']+)' passed",s))
+          before,after=passed('stock'),passed('candidate')
+          removed={'GroupCallInvitingTests.testNothingIsSaidWhenNobodyWasPicked','GroupCallInvitingTests.testAnInvitationFailsOnlyWhenNobodyIsCalled'}
+          assert before and after, (len(before),len(after))
+          assert before-after==removed and not after-before,(before-after,after-before)
+          for label in ('stock','candidate'):
+              for kind in ('package','document'):
+                  assert Path(f'/tmp/{label}-{kind}.exit').read_text().strip()=='0',(label,kind)
+          print('NATIVE_PACKAGE_COUNTS stock',len(before),'candidate',len(after),'only moved outcome cases',sorted(removed))
+          print('Both actual document test commands exited zero; inspect their full case totals.')
+          PY
+      - name: Full Linux sample app and page inspection before and after
+        shell: bash
+        run: |
+          set -euxo pipefail
+          BASE=17ddc4a1f8517604c1839eae4332713042c302ec
+          CANDIDATE=542b218cda914686376ba06538ca192b9bc24a43
+          git submodule update --init -- submodules/tlottie submodules/tinyasr submodules/libprisma
+          mapfile -t FILES < <(git diff --name-only "$BASE" "$CANDIDATE")
+          function verify_app() {
+            local label="$1"
+            local rc=0
+            echo "=== $label OFFICIAL APP BUILD ==="
+            (python3 -B packages/TelegramHost/build.py --engine "$TELEGRAM_ENGINE" --jobs 3 --sample-account 2>&1 | tee "/tmp/$label-app.log") || rc=$?
+            echo "$rc" > "/tmp/$label-app.exit"
+            if test "$rc" != 0; then return; fi
+            local program=packages/TelegramHost/.build/out/Products/Debug-linux-x86_64/Telegram
+            test -x "$program"
+            readelf -h "$program"
+            mapfile -t PAGES < <(python3 -B - "$program" <<'PY'
+          import importlib.util
+          from pathlib import Path
+          import sys
+          path=Path("packages/TelegramHost/pages.py").resolve()
+          spec=importlib.util.spec_from_file_location('pages',path)
+          mod=importlib.util.module_from_spec(spec)
+          sys.modules[spec.name]=mod
+          spec.loader.exec_module(mod)
+          pages,conflicts=mod.registry(Path(sys.argv[1]).resolve().parent)
+          groups={'calls.groupcall','calls.groupsettings','calls.rtmpstart','calls.groupcall.statusbar','calls.groupcall.notices'}
+          for name in sorted(set(pages)&groups): print(name)
+          PY
+            )
+            printf 'REGISTERED GROUP CALL PAGES %s\n' "${PAGES[*]}"
+            printf '%s\n' "${PAGES[@]}" > "/tmp/$label-page-ids"
+            if ! grep -Fxq calls.groupcall "/tmp/$label-page-ids"; then echo 1 > "/tmp/$label-pages.exit"; return; fi
+            rc=0
+            python3 -B packages/TelegramHost/pages.py --program "$program" --only "${PAGES[@]}" --click --fail-on-crash-or-hang --jobs 1 --output "/tmp/$label-pages.tsv" || rc=$?
+            echo "$rc" > "/tmp/$label-pages.exit"
+            if test -s "/tmp/$label-pages.tsv"; then cat "/tmp/$label-pages.tsv"; fi
+          }
+          git restore --source="$BASE" -- "${FILES[@]}"
+          git diff --exit-code "$BASE" -- "${FILES[@]}"
+          verify_app stock
+          git restore --source="$CANDIDATE" -- "${FILES[@]}"
+          git diff --exit-code "$CANDIDATE" -- "${FILES[@]}"
+          verify_app candidate
+          for label in stock candidate; do
+            test "$(cat "/tmp/$label-app.exit")" = 0
+            test "$(cat "/tmp/$label-pages.exit")" = 0
+            test -s "/tmp/$label-pages.tsv"
+          done
+          cmp /tmp/stock-page-ids /tmp/candidate-page-ids
+          diff -u /tmp/stock-pages.tsv /tmp/candidate-pages.tsv || true
+          echo 'Both official Linux sample builds and page runs completed; inspect actual page answers and differences, not just exit status.'
