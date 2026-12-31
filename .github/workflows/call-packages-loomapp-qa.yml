@@ -33,7 +33,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 4
+          fetch-depth: 6
           persist-credentials: false
       - name: Pin public source graph and validate candidate
         shell: bash
@@ -89,8 +89,17 @@ jobs:
           echo "LD_LIBRARY_PATH=$CALL_LIB:$PWD/.engine/native/target/release:$PWD/rust/app/build" >> "$GITHUB_ENV"
       - name: Native test targets (not partial fallback)
         shell: bash
+        env:
+          TELEGRAM_RUST_STANDALONE: '1'
         run: |
           set -euxo pipefail
+          # Package tests are standalone executables, not the combined GPUI application.
+          # TelegramRust/Package.swift links loom_bridge only in this mode.
+          test -s "$PWD/rust/app/build/libloom_bridge.a"
+          nm -g --defined-only "$PWD/rust/app/build/libloom_bridge.a" > /tmp/loom-bridge-symbols.txt
+          for symbol in loom_bridge_read telegram_call_film_validate telegram_skin_folder_pack; do
+            grep -E "[[:space:]]T[[:space:]]$symbol$" /tmp/loom-bridge-symbols.txt
+          done
           for p in CallVideoLayer PrivateCallScreen GroupCallScreenUI CallsUI; do
             swift package --manifest-cache none --package-path "packages/$p" dump-package > "/tmp/$p-manifest.json"
             python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open("/tmp/"+p+"-manifest.json")); assert p+"Tests" in [t["name"] for t in d["targets"]],d["targets"]' "$p"
@@ -100,6 +109,7 @@ jobs:
             echo "=== FULL PACKAGE TESTS $p ==="
             (swift test --package-path "packages/$p" --scratch-path "$PWD/.build/call-family" --manifest-cache none --disable-build-manifest-caching --jobs 3 2>&1 | tee "/tmp/$p-tests.log") || result=1
             grep -E 'Executed [0-9]+ tests?,|Test run with [0-9]+ tests' "/tmp/$p-tests.log" | tail -5 || true
+            grep -Eq 'Executed [1-9][0-9]* tests?,|Test run with [1-9][0-9]* tests?' "/tmp/$p-tests.log" || result=1
           done
           exit "$result"
       - name: Full app build and offline call-page smoke
