@@ -33,7 +33,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - name: Pin public source graph and validate candidate
         shell: bash
@@ -184,6 +184,29 @@ jobs:
           echo "PAGE_RUN_EXIT=$rc" | tee "/tmp/$label-pages.exit"
           if test -s "/tmp/$label-pages.md"; then cat "/tmp/$label-pages.md"; else echo "PAGE_REPORT_MISSING $label"; fi
           SH
+          # The pinned stock and candidate contain the exact same stale gallery test.
+          # Native compilation failed on the controller's nonexistent legacy view APIs.
+          # For this isolated Linux comparison only, use its actual portable LoomView;
+          # keep every test assertion unchanged and apply the same edit to BOTH builds.
+          GALLERY=packages/TelegramHost/Tests/TelegramTests/GalleryWiringTests.swift
+          test "$(git hash-object "$GALLERY")" = '2be5fa54dd3e3b3fa01710b792ae472084c57308'
+          test "$(git rev-parse "$BASE:$GALLERY")" = '2be5fa54dd3e3b3fa01710b792ae472084c57308'
+          test "$(git rev-parse "$CANDIDATE:$GALLERY")" = '2be5fa54dd3e3b3fa01710b792ae472084c57308'
+          python3 - "$GALLERY" <<'PY'
+          from pathlib import Path
+          import sys
+          path = Path(sys.argv[1])
+          text = path.read_text()
+          old = "let bar = try XCTUnwrap(pager.controlsDocument), panel = try XCTUnwrap(pager.captionPanel), caption = panel.view, box = caption.convert(panel.layoutFrame, to: nil)"
+          new = old.replace("pager.controlsDocument)", "pager.controlsDocument?.loomView)")
+          assert text.count(old) == 1 and text.count(new) == 0
+          updated = text.replace(old, new)
+          assert updated.replace(new, old) == text
+          path.write_text(updated)
+          PY
+          QA_GALLERY_BLOB="$(git hash-object "$GALLERY")"
+          git diff -- "$GALLERY"
+          echo "QA_ONLY_GALLERY_ADAPTER=$QA_GALLERY_BLOB"
           # Candidate first; do not skip a failed relevant test or a page.
           echo '=== CANDIDATE ==='
           python3 -B /tmp/call-focused.py 2>&1 | tee /tmp/candidate-app.log
@@ -193,9 +216,12 @@ jobs:
           # remain in use. The original source and QA branch are never modified.
           git restore --source="$BASE" -- "${FILES[@]}"
           git diff --exit-code "$BASE" -- "${FILES[@]}"
+          test "$(git hash-object "$GALLERY")" = "$QA_GALLERY_BLOB"
           echo '=== STOCK ==='
           python3 -B /tmp/call-focused.py 2>&1 | tee /tmp/stock-app.log
           bash /tmp/call-pages.sh stock
+          git restore --source="$BASE" -- "$GALLERY"
+          test "$(git hash-object "$GALLERY")" = '2be5fa54dd3e3b3fa01710b792ae472084c57308'
           python3 - <<'PY'
           import collections
           from pathlib import Path
