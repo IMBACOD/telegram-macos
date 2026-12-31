@@ -1,0 +1,53 @@
+name: Page table ending spans QA
+on:
+  push:
+    branches:
+      - ci/page-table-ending-spans-20261231
+    paths:
+      - '.github/workflows/page-table-ending-spans-qa.yml'
+permissions:
+  contents: read
+jobs:
+  page-tables:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Confirm exact source and isolate dependency-free crate
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          rustc --version
+          cargo --version
+          git diff --exit-code 8c0ba60be85c7fdf6969743fad133ace0076df99 HEAD -- rust/page-tables
+          cp -a rust/page-tables "$RUNNER_TEMP/page-tables"
+          test -f "$RUNNER_TEMP/page-tables/tests/swift.txt"
+      - name: Prove the old layout and regression on stock code
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/page-tables"
+          git show ca11e0a80d2bf988a50eb0799ac031fc64c81919:rust/page-tables/src/lib.rs > "$dir/src/lib.rs"
+          git show ca11e0a80d2bf988a50eb0799ac031fc64c81919:rust/page-tables/tests/swift.rs > "$dir/tests/swift.rs"
+          cargo test --offline --manifest-path "$dir/Cargo.toml" --release --test swift same_tables_as_swift -- --exact --nocapture
+          cargo test --offline --manifest-path "$dir/Cargo.toml" --release --test swift a_spanning_cell_stretches_the_last_row -- --exact --nocapture
+          set +e
+          cargo test --offline --manifest-path "$dir/Cargo.toml" --release --test swift ending_spans_share_the_final_row_height -- --exact --nocapture 2>&1 | tee /tmp/table-stock.log
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -ne 0
+          grep -F 'test ending_spans_share_the_final_row_height ... FAILED' /tmp/table-stock.log
+          grep -F '0 passed; 1 failed' /tmp/table-stock.log
+      - name: Validate corrected layout and all crate tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/page-tables"
+          cp rust/page-tables/src/lib.rs "$dir/src/lib.rs"
+          cp rust/page-tables/tests/swift.rs "$dir/tests/swift.rs"
+          cmp rust/page-tables/tests/swift.txt "$dir/tests/swift.txt"
+          cargo test --offline --manifest-path "$dir/Cargo.toml" --release -- --nocapture
