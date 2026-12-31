@@ -1,0 +1,241 @@
+name: Call package migration current-pin differential QA
+on:
+  push:
+    branches: [ci/call-packages-loomapp-current-20261231]
+    paths: ['.github/workflows/call-packages-loomapp-qa.yml']
+permissions:
+  contents: read
+concurrency:
+  group: call-packages-loomapp-qa
+  cancel-in-progress: false
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: 'false'
+      CARGO_BUILD_JOBS: '3'
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install Linux build tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git python3 curl ca-certificates build-essential pkg-config libasound2-dev libssl-dev clang-18 lld-18 llvm-18 cmake ninja-build zstd unzip meson nasm gperf make patch perl libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwebkit2gtk-4.1-dev
+          apt-get clean
+          curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
+          echo '20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  /tmp/rustup-init' | sha256sum -c
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.0
+          rm /tmp/rustup-init
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Pin public source graph and validate candidate
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git config --global --add safe.directory "$PWD"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git merge-base --is-ancestor 'fd22d62fdf1edb397688827566328a88422a83d5' HEAD
+          test "$(git rev-parse 'fd22d62fdf1edb397688827566328a88422a83d5^')" = '26d3667398f237baa3bd09cc61a466c05708b2ef'
+          test "$(git diff --name-only 'fd22d62fdf1edb397688827566328a88422a83d5' HEAD)" = '.github/workflows/call-packages-loomapp-qa.yml'
+          git diff --check '26d3667398f237baa3bd09cc61a466c05708b2ef' 'fd22d62fdf1edb397688827566328a88422a83d5'
+          git submodule update --init -- packages/Loom tools/agent-harness submodules/tg_owt submodules/tgcalls
+          git submodule update --init --recursive -- third-party/widget-sandbox
+          test "$(git -C packages/Loom rev-parse HEAD)" = '6458d6b3449344ccd35268f26c08156e1bf02de0'
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          # Official public Linux checkout from packages/TelegramHost/README.md.
+          # The private GitLab gitlink 3424044f... is unavailable on GitHub.
+          git -C submodules/telegram-ios checkout --detach ddab7481048eeec8411ffd583d2d51854ec76842
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = 'ddab7481048eeec8411ffd583d2d51854ec76842'
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/td/td
+          python3 scripts/prepare-telegram-api.py
+          swift --version
+          rustc --version
+          df -h .
+      - name: Repository lints (unmodified baselines)
+        shell: bash
+        run: |
+          set -uo pipefail
+          result=0
+          for lint in lint-deps lint-swift-size lint-portable; do
+            echo "=== $lint ==="
+            python3 -B "tools/$lint" --ci || result=1
+          done
+          echo "LINT_EXIT=$result"
+          exit "$result"
+        continue-on-error: true
+      - name: Stage and build real engine and Rust bridge
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -B tools/engine/stage.py --jobs 3 "$PWD/.engine"
+          echo "TELEGRAM_ENGINE=$PWD/.engine" >> "$GITHUB_ENV"
+          (cd .engine && cargo build --release --manifest-path native/Cargo.toml)
+          bash rust/app/build.sh
+      - name: Build real call library
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -B core-xprojects/calls/calls.py core-xprojects/calls/build --jobs 3
+          CALL_LIB="$PWD/core-xprojects/calls/build/x64/lib"
+          test -f "$CALL_LIB/libcall_engine.so"
+          echo "CLIENT_CALLS_LIBRARY=$CALL_LIB" >> "$GITHUB_ENV"
+          echo "VOICE_OPUS_LIBRARY=$(dirname "$CALL_LIB")" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$CALL_LIB:$PWD/.engine/native/target/release:$PWD/rust/app/build" >> "$GITHUB_ENV"
+      - name: Native test targets (not partial fallback)
+        shell: bash
+        env:
+          TELEGRAM_RUST_STANDALONE: '1'
+        run: |
+          set -euxo pipefail
+          # Package tests are standalone executables, not the combined GPUI application.
+          # TelegramRust/Package.swift links loom_bridge only in this mode.
+          test -s "$PWD/rust/app/build/libloom_bridge.a"
+          nm -g --defined-only "$PWD/rust/app/build/libloom_bridge.a" > /tmp/loom-bridge-symbols.txt
+          for symbol in loom_bridge_read telegram_call_film_validate telegram_skin_folder_pack; do
+            grep -E "[[:space:]]T[[:space:]]$symbol$" /tmp/loom-bridge-symbols.txt
+          done
+          for p in CallVideoLayer PrivateCallScreen GroupCallScreenUI CallsUI; do
+            swift package --manifest-cache none --package-path "packages/$p" dump-package > "/tmp/$p-manifest.json"
+            python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open("/tmp/"+p+"-manifest.json")); assert p+"Tests" in [t["name"] for t in d["targets"]],d["targets"]' "$p"
+          done
+          result=0
+          for p in CallVideoLayer PrivateCallScreen GroupCallScreenUI CallsUI; do
+            echo "=== FULL PACKAGE TESTS $p ==="
+            (swift test --package-path "packages/$p" --scratch-path "$PWD/.build/call-family" --manifest-cache none --disable-build-manifest-caching --jobs 3 2>&1 | tee "/tmp/$p-tests.log") || result=1
+            grep -E 'Executed [0-9]+ tests?,|Test run with [0-9]+ tests' "/tmp/$p-tests.log" | tail -5 || true
+            grep -Eq 'Executed [1-9][0-9]* tests?,|Test run with [1-9][0-9]* tests?' "/tmp/$p-tests.log" || result=1
+          done
+          exit "$result"
+      - name: Current candidate and stock focused app proof
+        shell: bash
+        run: |
+          set -euxo pipefail
+          BASE=26d3667398f237baa3bd09cc61a466c05708b2ef
+          CANDIDATE=fd22d62fdf1edb397688827566328a88422a83d5
+          git submodule update --init -- submodules/tlottie submodules/tinyasr submodules/libprisma
+          mapfile -t FILES < <(git diff --name-only "$BASE" "$CANDIDATE")
+          test "${#FILES[@]}" -eq 19
+          git diff --exit-code "$CANDIDATE" -- "${FILES[@]}"
+          cat >/tmp/call-focused.py <<'PY'
+          import importlib.util
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          path = Path("packages/TelegramHost/build.py").resolve()
+          spec = importlib.util.spec_from_file_location("focused_telegram_build", path)
+          module = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = module
+          spec.loader.exec_module(module)
+          original = module.run
+          ran = []
+          # Same official application build and test configuration;
+          # only reduce SwiftPM test selection to the relevant cases and the
+          # actual failed cases observed in the previous 3-hour workflow.
+          expression = ("AccountMediaTests|RunningCallTests|"
+              "FirstChatsTests/testTheChatsAppearAfterASignInInThisRun|"
+              "FirstChatsTests/testTheChatsAppearWhenTheServerCannotListTheArchive|"
+              "FormulaTextTests/testWordsInAFormulaLookLikeTheSameWordsInAMessage|"
+              "GalleryWiringTests/testAShownCaptionGetsThePressWhereTheEmptyBarLiesOverItAndTheThumbnailsOfTheBarKeepTheirs|"
+              "GalleryWiringTests/testClosingTheWindowOfTheViewerClosesTheViewerAndAnotherPhotoOpens|"
+              "GalleryWiringTests/testLeavingFullScreenGivesTheVideoBackToTheViewer|"
+              "LoomAppsTests/testAnAppThatCannotStartShowsWhy|"
+              "StartFailureTests/testEveryFailureShowsItsReasonAndItsButtonsInsideTheWindow|"
+              "StartLibrariesTests/testAnEmojiReachesTheFieldNextToItsSmiley|"
+              "StartShareTests/testAPathThatDoesNotAnswerFreezesNothingAndIsGivenUp")
+          def run(*command, **kwargs):
+              if tuple(command[:3]) == ("swift", "test", "--skip-build"):
+                  assert not ran, "unexpected duplicate invocation from build.py"
+                  print("QA_FILTER=" + expression, flush=True)
+                  code = 0
+                  try:
+                      original(*command, "--filter", expression, **kwargs)
+                  except subprocess.CalledProcessError as e:
+                      code = e.returncode
+                  ran.append(code)
+                  print(f"FOCUSED_SWIFT_TEST_EXIT={code}", flush=True)
+                  return None
+              return original(*command, **kwargs)
+          module.run = run
+          sys.argv = [str(path), "--engine", os.environ["TELEGRAM_ENGINE"], "--jobs", "3", "--test"]
+          module.main()
+          assert len(ran) == 1, "selected test command was not run"
+          PY
+          cat >/tmp/call-pages.sh <<'SH'
+          set -euxo pipefail
+          label="$1"
+          program=packages/TelegramHost/.build/out/Products/Debug-linux-x86_64/Telegram
+          test -x "$program"
+          readelf -h "$program"
+          set +e
+          python3 -B packages/TelegramHost/pages.py --program "$program" --only calls.recent calls.settings --fail-on-crash-or-hang --jobs 1 --output "/tmp/$label-pages.md"
+          rc=$?
+          set -e
+          echo "PAGE_RUN_EXIT=$rc" | tee "/tmp/$label-pages.exit"
+          if test -s "/tmp/$label-pages.md"; then cat "/tmp/$label-pages.md"; else echo "PAGE_REPORT_MISSING $label"; fi
+          SH
+          # Candidate first; do not skip a failed relevant test or a page.
+          echo '=== CANDIDATE ==='
+          python3 -B /tmp/call-focused.py 2>&1 | tee /tmp/candidate-app.log
+          bash /tmp/call-pages.sh candidate
+          # Restore only the 19 audited files to the exact current upstream base;
+          # the same public iOS/engine pins, container, runner and test filter
+          # remain in use. The original source and QA branch are never modified.
+          git restore --source="$BASE" -- "${FILES[@]}"
+          git diff --exit-code "$BASE" -- "${FILES[@]}"
+          echo '=== STOCK ==='
+          python3 -B /tmp/call-focused.py 2>&1 | tee /tmp/stock-app.log
+          bash /tmp/call-pages.sh stock
+          python3 - <<'PY'
+          import collections
+          from pathlib import Path
+          import re
+          expected = set("""AccountMediaTests.testTheScreenButtonOfACallOpensOneWindowThatFollowsTheCall
+          FirstChatsTests.testTheChatsAppearAfterASignInInThisRun
+          FirstChatsTests.testTheChatsAppearWhenTheServerCannotListTheArchive
+          FormulaTextTests.testWordsInAFormulaLookLikeTheSameWordsInAMessage
+          GalleryWiringTests.testAShownCaptionGetsThePressWhereTheEmptyBarLiesOverItAndTheThumbnailsOfTheBarKeepTheirs
+          GalleryWiringTests.testClosingTheWindowOfTheViewerClosesTheViewerAndAnotherPhotoOpens
+          GalleryWiringTests.testLeavingFullScreenGivesTheVideoBackToTheViewer
+          LoomAppsTests.testAnAppThatCannotStartShowsWhy
+          StartFailureTests.testEveryFailureShowsItsReasonAndItsButtonsInsideTheWindow
+          StartLibrariesTests.testAnEmojiReachesTheFieldNextToItsSmiley
+          StartShareTests.testAPathThatDoesNotAnswerFreezesNothingAndIsGivenUp""".split())
+          def read(label):
+              s = Path("/tmp/" + label + "-app.log").read_text(errors="replace")
+              found = collections.defaultdict(collections.Counter)
+              for test, status in re.findall(r"Test Case '([^']+)' (passed|failed|skipped) \(", s):
+                  found[test][status] += 1
+              assert expected <= set(found), (label, "missing expected tests", expected - set(found))
+              assert any(x.startswith("RunningCallTests.") for x in found), (label, "running-call tests absent")
+              assert all(x.startswith(("AccountMediaTests.", "RunningCallTests.")) or x in expected for x in found), (label, "unfiltered test execution")
+              match = re.search(r"^FOCUSED_SWIFT_TEST_EXIT=(\d+)$", s, re.M)
+              assert match, (label, "test invocation exit not captured")
+              assert int(match[1]) == 0 or any(v["failed"] for v in found.values()), (label, "nonzero test exit without recorded failed case")
+              print(label, "unique cases", len(found), "all outcomes", dict(sum(found.values(), collections.Counter())))
+              for test, statuses in sorted(found.items()):
+                  print(label, test, dict(statuses))
+              # Compare failures by exact source location and test, not just class.
+              assertions = collections.Counter(re.findall(r"(/packages/TelegramHost/Tests/TelegramTests/[^:\n]+:\d+): error: (\w+\.\w+) : (XCT\w+ failed)", s))
+              return found, assertions
+          candidate, ca = read("candidate")
+          stock, sa = read("stock")
+          assert set(candidate) == set(stock), ("mismatched coverage", set(candidate) ^ set(stock))
+          assert all(sum(candidate[case].values()) == sum(stock[case].values()) for case in candidate), "different execution counts"
+          new = {case: (dict(candidate[case]), dict(stock[case])) for case in candidate if candidate[case]["failed"] > stock[case]["failed"] or candidate[case]["skipped"] > stock[case]["skipped"]}
+          print("CANDIDATE_EXTRA_FAIL_OR_SKIP", new)
+          print("CANDIDATE_EXTRA_ASSERTION", dict(ca-sa))
+          for label in ("candidate","stock"):
+              status = Path("/tmp/"+label+"-pages.exit").read_text().strip()
+              print(label, status)
+              assert status == "PAGE_RUN_EXIT=0", (label, "call page smoke was not clean")
+          assert not new and not (ca-sa), "candidate added a failure or skip"
+          print("DIFFERENTIAL_COMPARISON_PASS (not full application suite green)")
+          PY
