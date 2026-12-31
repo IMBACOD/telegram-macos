@@ -1,0 +1,109 @@
+name: Call packages LoomApp migration Linux QA
+on:
+  push:
+    branches: [ci/call-packages-loomapp-20261231]
+    paths: ['.github/workflows/call-packages-loomapp-qa.yml']
+permissions:
+  contents: read
+concurrency:
+  group: call-packages-loomapp-qa
+  cancel-in-progress: false
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: 'false'
+      CARGO_BUILD_JOBS: '3'
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install Linux build tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git python3 curl ca-certificates build-essential pkg-config libasound2-dev libssl-dev clang-18 lld-18 llvm-18 cmake ninja-build zstd unzip meson nasm gperf make patch perl libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwebkit2gtk-4.1-dev
+          apt-get clean
+          curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
+          echo '20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  /tmp/rustup-init' | sha256sum -c
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.0
+          rm /tmp/rustup-init
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Pin public source graph and validate candidate
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git config --global --add safe.directory "$PWD"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          test "$(git rev-parse HEAD^)" = '376094460a5eac3f3cd1437f98a8e880036c37be'
+          test "$(git rev-parse HEAD^^)" = 'c4948232dd032315515f98ff9c333b85fee762e5'
+          git diff --check HEAD^^ HEAD^
+          git submodule update --init -- packages/Loom tools/agent-harness submodules/tg_owt submodules/tgcalls
+          git submodule update --init --recursive -- third-party/widget-sandbox
+          test "$(git -C packages/Loom rev-parse HEAD)" = '6458d6b3449344ccd35268f26c08156e1bf02de0'
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios checkout --detach 3424044f5e30f889be71d1c5f54e7dd8f7614a12
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/td/td
+          swift --version
+          rustc --version
+          df -h .
+      - name: Repository lints (unmodified baselines)
+        shell: bash
+        run: |
+          set -uo pipefail
+          result=0
+          for lint in lint-deps lint-swift-size lint-portable; do
+            echo "=== $lint ==="
+            python3 -B "tools/$lint" --ci || result=1
+          done
+          echo "LINT_EXIT=$result"
+          exit "$result"
+        continue-on-error: true
+      - name: Stage and build real engine and Rust bridge
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -B tools/engine/stage.py --jobs 3 "$PWD/.engine"
+          echo "TELEGRAM_ENGINE=$PWD/.engine" >> "$GITHUB_ENV"
+          (cd .engine && cargo build --release --manifest-path native/Cargo.toml)
+          bash rust/app/build.sh
+      - name: Build real call library
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -B core-xprojects/calls/calls.py core-xprojects/calls/build --jobs 3
+          CALL_LIB="$PWD/core-xprojects/calls/build/x64/lib"
+          test -f "$CALL_LIB/libcall_engine.so"
+          echo "CLIENT_CALLS_LIBRARY=$CALL_LIB" >> "$GITHUB_ENV"
+          echo "VOICE_OPUS_LIBRARY=$(dirname "$CALL_LIB")" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$CALL_LIB:$PWD/.engine/native/target/release:$PWD/rust/app/build" >> "$GITHUB_ENV"
+      - name: Native test targets (not partial fallback)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          for p in CallVideoLayer PrivateCallScreen GroupCallScreenUI CallsUI; do
+            swift package --manifest-cache none --package-path "packages/$p" dump-package > "/tmp/$p-manifest.json"
+            python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open("/tmp/"+p+"-manifest.json")); assert p+"Tests" in [t["name"] for t in d["targets"]],d["targets"]' "$p"
+          done
+          result=0
+          for p in CallVideoLayer PrivateCallScreen GroupCallScreenUI CallsUI; do
+            echo "=== FULL PACKAGE TESTS $p ==="
+            (swift test --package-path "packages/$p" --scratch-path "$PWD/.build/call-family" --manifest-cache none --disable-build-manifest-caching --jobs 3 2>&1 | tee "/tmp/$p-tests.log") || result=1
+            grep -E 'Executed [0-9]+ tests?,|Test run with [0-9]+ tests' "/tmp/$p-tests.log" | tail -5 || true
+          done
+          exit "$result"
+      - name: Full app build and offline call-page smoke
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git submodule update --init -- submodules/tlottie submodules/tinyasr submodules/libprisma
+          python3 -B packages/TelegramHost/build.py --engine "$TELEGRAM_ENGINE" --jobs 3 --test
+          test -x packages/TelegramHost/.build/debug/Telegram
+          python3 -B packages/TelegramHost/pages.py --only calls.recent calls.settings --fail-on-crash-or-hang --jobs 1 --output /tmp/call-pages.md
+          cat /tmp/call-pages.md
