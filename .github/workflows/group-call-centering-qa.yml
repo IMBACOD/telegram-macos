@@ -1,0 +1,422 @@
+name: Group call centering and atomic page geometry differential QA
+on:
+  push:
+    branches: [ci/group-call-centering-9524]
+    paths: ['.github/workflows/group-call-centering-qa.yml']
+permissions:
+  contents: read
+concurrency:
+  group: group-call-centering-qa
+  cancel-in-progress: false
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: 'false'
+      CARGO_BUILD_JOBS: '3'
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install Linux build tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git python3 curl ca-certificates build-essential pkg-config libasound2-dev libssl-dev clang-18 lld-18 llvm-18 cmake ninja-build zstd unzip meson nasm gperf make patch perl libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwebkit2gtk-4.1-dev
+          apt-get clean
+          curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
+          echo '20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  /tmp/rustup-init' | sha256sum -c
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.0
+          rm /tmp/rustup-init
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Pin public source graph and validate candidate
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git config --global --add safe.directory "$PWD"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git merge-base --is-ancestor '7e4d70b98aad558d798260b8dcc8726f9f5d062d' HEAD
+          test "$(git rev-parse '7e4d70b98aad558d798260b8dcc8726f9f5d062d^')" = '05aa0c24d919f93c533cab18ef6e6d963e38858d'
+          test "$(git rev-parse '05aa0c24d919f93c533cab18ef6e6d963e38858d^')" = '770ed2f274ea9d01d09364357c38d05daed7e46a'
+          test "$(git diff --name-only '7e4d70b98aad558d798260b8dcc8726f9f5d062d' HEAD)" = '.github/workflows/group-call-centering-qa.yml'
+          git diff --check '770ed2f274ea9d01d09364357c38d05daed7e46a' '7e4d70b98aad558d798260b8dcc8726f9f5d062d'
+          git submodule update --init -- packages/Loom tools/agent-harness submodules/tg_owt submodules/tgcalls
+          git submodule update --init --recursive -- third-party/widget-sandbox
+          test "$(git -C packages/Loom rev-parse HEAD)" = '9e4b9c6c7fb9718b1ef4a5a63aca9686938f54a5'
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          # Official public Linux checkout from packages/TelegramHost/README.md.
+          # The private GitLab gitlink 3424044f... is unavailable on GitHub.
+          git -C submodules/telegram-ios checkout --detach d5a326079a3a64df6dc82495d5d7dfd6c0441492
+          test "$(git -C submodules/telegram-ios rev-parse HEAD)" = 'd5a326079a3a64df6dc82495d5d7dfd6c0441492'
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/td/td
+          # Linux uses tools/engine/stage.py's native SwiftTL generation below;
+          # scripts/prepare-telegram-api.py is Xcode-only (requires xcrun).
+          swift --version
+          rustc --version
+          df -h .
+      - name: Compare repository lints (unmodified baselines)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          BASE=770ed2f274ea9d01d09364357c38d05daed7e46a
+          CANDIDATE=7e4d70b98aad558d798260b8dcc8726f9f5d062d
+          mapfile -t FILES < <(git diff --name-only "$BASE" "$CANDIDATE")
+          test "${#FILES[@]}" -eq 11
+          function checks() {
+            local label="$1"
+            for lint in lint-deps lint-swift-size lint-portable; do
+              rc=0
+              python3 -B "tools/$lint" --ci > "/tmp/$label-$lint.log" 2>&1 || rc=$?
+              echo "$rc" > "/tmp/$label-$lint.exit"
+              cat "/tmp/$label-$lint.log"
+              echo "$label $lint exit=$rc"
+            done
+          }
+          checks candidate
+          git restore --source="$BASE" -- "${FILES[@]}"
+          checks stock
+          git restore --source="$CANDIDATE" -- "${FILES[@]}"
+          git diff --exit-code "$CANDIDATE" -- "${FILES[@]}"
+          # Only the measured wall time in lint-deps' first summary line is nondeterministic.
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          for label in ('stock','candidate'):
+              p=Path(f'/tmp/{label}-lint-deps.log')
+              source=p.read_text()
+              normalized,n=re.subn(r'(?m)^(lint-deps: \d+ packages, \d+ targets, \d+ cross-package edges in )\d+(?:\.\d+)? s$',r'\1<elapsed> s',source)
+              assert n==1,(label,'expected exactly one elapsed-time summary')
+              Path(f'/tmp/{label}-lint-deps.normalized').write_text(normalized)
+          PY
+          cmp /tmp/stock-lint-deps.normalized /tmp/candidate-lint-deps.normalized
+          cmp /tmp/stock-lint-portable.log /tmp/candidate-lint-portable.log
+          for lint in lint-deps lint-portable; do
+            cmp "/tmp/stock-$lint.exit" "/tmp/candidate-$lint.exit"
+          done
+          if test "$(cat /tmp/candidate-lint-deps.exit)" != 0; then echo "Identical existing dependency lint failure; not all-green lints"; fi
+          test "$(cat /tmp/stock-lint-swift-size.exit)" = 0
+          test "$(cat /tmp/candidate-lint-swift-size.exit)" = 0
+          if test "$(cat /tmp/candidate-lint-portable.exit)" != 0; then echo "Identical existing portability lint failure; not all-green lints"; fi
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          totals = [int(re.search(r'Swift lines: (\d+)', Path(f'/tmp/{label}-lint-swift-size.log').read_text()).group(1)) for label in ('stock','candidate')]
+          assert totals[0] - totals[1] == 38, totals
+          print('lint comparison: dependencies identical, portable identical, Swift total fell by 38', totals)
+          PY
+      - name: Native Swift exact legacy offset comparison
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git show 770ed2f274ea9d01d09364357c38d05daed7e46a:packages/GroupCallScreenUI/Sources/GroupCallScreenUI/Portable/GroupCallPortablePolicy.swift > /tmp/StockGroupCallPortablePolicy.swift
+          cat >/tmp/main.swift <<'SWIFT'
+          import Foundation
+          var cases = 0
+          for x in [-1920.25, -100.25, 0, 100, 100.125] {
+              for y in [-1080.125, -50.5, 0, 50, 25.125] {
+                  for w in [399.0, 400, 1001, 1002.25, 1920] {
+                      for h in [299.0, 300, 701, 701.75, 1080] {
+                          for size in [CGSize(width:400,height:300), CGSize(width:380,height:600), CGSize(width:380,height:380)] {
+                              for scale in [-1.0, 0, 1, 1.25, 1.5, 2, 3] {
+                                  let old = GroupCallWindowFramePolicy.centeredOrigin(screenMinX:x,screenMinY:y,screenWidth:w,screenHeight:h,windowWidth:Double(size.width),windowHeight:Double(size.height),backingScale:scale)
+                                  let actual = CallWindowGeometry.centred(size,in:CGRect(x:x,y:y,width:w,height:h),backingScale:CGFloat(scale))
+                                  precondition(Double(actual.origin.x).bitPattern == old.x.bitPattern && Double(actual.origin.y).bitPattern == old.y.bitPattern && actual.size == size,"offset rounding differs")
+                                  cases += 1
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          let size=CGSize(width:400,height:300), screen=CGRect(x:-100.25,y:50.125,width:1001,height:701)
+          precondition(CallWindowGeometry.centred(size,in:screen,backingScale:1) != CallWindowGeometry.centred(size,in:screen) { $0.rounded(.down) })
+          precondition(cases == 13125)
+          print("Exact legacy vs shared geometry:",cases,"cases, absolute rounding negative control distinguished")
+          SWIFT
+          swiftc -O /tmp/StockGroupCallPortablePolicy.swift packages/CallVideoLayer/Sources/CallVideoCore/CallVideoRenderLayout.swift /tmp/main.swift -o /tmp/centering-check
+          /tmp/centering-check
+      - name: Stage and build real engine and Rust bridge
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -B tools/engine/stage.py --jobs 3 "$PWD/.engine"
+          test -s "$PWD/.engine/cache/api.stamp"
+          test -n "$(find "$PWD/.engine/Sources/TelegramApi" -maxdepth 1 -type f -name 'Api*.swift' -size +0c -print -quit)"
+          echo "TELEGRAM_ENGINE=$PWD/.engine" >> "$GITHUB_ENV"
+          (cd .engine && cargo build --release --manifest-path native/Cargo.toml)
+          bash rust/app/build.sh
+      - name: Build real call library
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -B core-xprojects/calls/calls.py core-xprojects/calls/build --jobs 3
+          CALL_LIB="$PWD/core-xprojects/calls/build/x64/lib"
+          test -f "$CALL_LIB/libcall_engine.so"
+          echo "CLIENT_CALLS_LIBRARY=$CALL_LIB" >> "$GITHUB_ENV"
+          echo "VOICE_OPUS_LIBRARY=$(dirname "$CALL_LIB")" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$CALL_LIB:$PWD/.engine/native/target/release:$PWD/rust/app/build" >> "$GITHUB_ENV"
+      - name: Real native call geometry and group package tests before and after
+        shell: bash
+        env:
+          TELEGRAM_RUST_STANDALONE: '1'
+        run: |
+          set -euxo pipefail
+          BASE=770ed2f274ea9d01d09364357c38d05daed7e46a
+          CANDIDATE=7e4d70b98aad558d798260b8dcc8726f9f5d062d
+          mapfile -t FILES < <(git diff --name-only "$BASE" "$CANDIDATE")
+          test "${#FILES[@]}" -eq 11
+          test -s "$PWD/rust/app/build/libloom_bridge.a"
+          for package in CallVideoLayer GroupCallScreenUI; do
+            swift package --manifest-cache none --package-path "packages/$package" dump-package > "/tmp/$package-manifest.json"
+          done
+          python3 - <<'PY'
+          import json
+          for package,tests in [('CallVideoLayer',{'CallVideoCoreTests','CallVideoLayerTests'}),('GroupCallScreenUI',{'GroupCallScreenUITests'})]:
+              d=json.load(open(f'/tmp/{package}-manifest.json'))
+              assert tests<=set(t['name'] for t in d['targets']), (package,tests)
+          PY
+          TEST_FILE=packages/GroupCallScreenUI/Tests/GroupCallScreenUITests/GroupCallWindowGeometrySequenceTests.swift
+          test ! -e "$TEST_FILE"
+          trap 'rm -f "$TEST_FILE"' EXIT
+          cat > "$TEST_FILE" <<'SWIFT'
+          import Foundation
+          import LoomCompiler
+          import LoomCore
+          import LoomTelegram
+          import LoomUI
+          import XCTest
+          @testable import GroupCallScreenUI
+          
+          // CI-only differential harness. On stock, reproduce GroupCallRoom.resize's exact
+          // positive/distinct publication contract through the actual calls.room source.
+          // On candidate, only resize the native LoomView; no synthetic resize events.
+          final class GroupCallWindowGeometrySequenceTests: XCTestCase {
+              func testNativePageGeometryDoesNotAddVideoRequests() throws {
+                  _ = GroupCallInvitationScenarios.installTheme
+                  var file = URL(fileURLWithPath: #filePath)
+                  for _ in 0..<3 { file.deleteLastPathComponent() }
+                  file.appendPathComponent("Sources/GroupCallScreenUI/Loom/calls.groupcall.loom")
+                  let libraries = LoomTelegramLibraries.registry()
+                  let compiled = try LoomScreenBuild.compile(file: file, prelude: LoomCompiler.PreparedPrelude(LoomPrelude.telegram), libraries: libraries)
+                  let document = try Document(data: XCTUnwrap(compiled.binary))
+                  let candidate = document.slot(named: "windowGeometry") != nil
+                  let first = CGSize(width: 380, height: 600)
+                  var lastSize = first
+                  var roomUpdate: ((Value) -> Void)?
+                  var requests: [Value] = []
+                  var facts: [String: Value] = [
+                      "title": "Geometry fixture", "participantCount": 3, "videoAllowed": true, "networkState": "connected",
+                      "windowIsFullscreen": false, "windowPinned": false, "isMuted": false, "mutePermission": true,
+                      "canManageCall": true, "isCreator": false, "isStream": false, "isConference": false,
+                      "hasVideo": false, "hasScreencast": false, "messagesEnabled": false, "hasChat": true,
+                      "callStartedAt": 0, "videoLimit": 30, "messageLimit": 128, "conferenceLimit": 10,
+                      "windowShown": true, "reactionsReady": false, "captionStatus": "off", "captions": [], "messages": [],
+                      "peer": ["peerId": "900", "title": "Call", "isChannel": true],
+                      "account": ["peerId": "100", "title": "Me", "compactTitle": "Me"],
+                      "participants": [
+                          ["peerId": "101", "compactTitle": "Ada", "audioSource": 1101, "joined": 10, "joinedVideo": true, "camera": "a"],
+                          ["peerId": "102", "compactTitle": "Ben", "audioSource": 1102, "joined": 11, "joinedVideo": true, "camera": "b"],
+                          ["peerId": "100", "compactTitle": "Me", "audioSource": 1100, "joined": 12, "joinedVideo": false],
+                      ],
+                      "activeVideos": [["endpoint": "a", "mode": "main", "order": 1], ["endpoint": "b", "mode": "main", "order": 2]],
+                      "invited": [], "encryptionKeyEmoji": [],
+                  ]
+                  if !candidate { facts["width"] = .double(Double(first.width)); facts["height"] = .double(Double(first.height)) }
+                  libraries.implementSource("calls.room") { _, _, update in roomUpdate = update; update(.record(facts)); return {} }
+                  libraries.implementSource("calls.levels") { _, _, update in update(["own": 0.0, "peers": [:]]); return {} }
+                  libraries.implementSource("calls.connection") { _, _, _ in return {} }
+                  libraries.implement("app.now") { _ in .double(1765800000) }
+                  libraries.implement("ui.pointerState") { _ in ["inside": false, "keyWindow": true, "menuOpen": false] }
+                  libraries.implement("ui.hasScreencastPicker") { _ in false }
+                  libraries.implementAction("ui.publish") { values, _ in
+                      if let command = values.first?.asList, command.first?.asString == "requestVideo", command.count == 2 { requests.append(command[1]) }
+                  }
+                  var context = LoomUIContext(theme: .dark, localize: { $0 })
+                  context.libraries = libraries
+                  let view = LoomView(document: document, context: context, frame: CGRect(origin: .zero, size: first), trust: .app)
+                  func settle() { for _ in 0..<3 { view.updateNow() } }
+                  func field(_ key: String, _ slot: String) throws -> Value {
+                      let value = try XCTUnwrap(view.runtime.value(of: slot), "Missing \(slot)")
+                      guard case let .record(record) = value else { throw NSError(domain: "CallGeometry", code: 1) }
+                      return try XCTUnwrap(record[key])
+                  }
+                  func check(_ label: String, _ expected: CGSize, _ count: Int) throws {
+                      settle()
+                      let slot = candidate ? "windowGeometry" : "call"
+                      XCTAssertEqual(try XCTUnwrap(try field("width", slot).asDouble).bitPattern, Double(expected.width).bitPattern, label)
+                      XCTAssertEqual(try XCTUnwrap(try field("height", slot).asDouble).bitPattern, Double(expected.height).bitPattern, label)
+                      XCTAssertEqual(requests.count, count, label)
+                      XCTAssertGreaterThan(try XCTUnwrap(requests.last?.asList).count, 0, label)
+                      let tiles = try field("videoTiles", "data")
+                      XCTAssertGreaterThan(try XCTUnwrap(tiles.asList).count, 0, label)
+                      print("CALL_GEOMETRY_TRACE \(label) \(Double(expected.width)) \(Double(expected.height)) \(requests.count) \(requests.last?.text ?? "nil") TILES \(tiles.text) AREA \(try field("videoAreaHeight", "data").text)")
+                  }
+                  func resize(_ size: CGSize) {
+                      view.frame = CGRect(origin: .zero, size: size)
+                      if !candidate, size.width > 0, size.height > 0, size != lastSize {
+                          facts["width"] = .double(Double(size.width)); facts["height"] = .double(Double(size.height)); lastSize = size
+                          roomUpdate?(.record(facts))
+                      }
+                  }
+                  try check("initial", first, 1)
+                  XCTAssertNotNil(roomUpdate)
+                  resize(first); try check("repeated", first, 1)
+                  let narrow = CGSize(width: 499.75, height: 601.125)
+                  resize(narrow); try check("fractional-narrow", narrow, 2)
+                  resize(CGSize(width: 0, height: narrow.height)); try check("zero-width", narrow, 2)
+                  resize(CGSize(width: narrow.width, height: 0)); try check("zero-height", narrow, 2)
+                  facts["title"] = "Changed while zero"; roomUpdate?(.record(facts)); try check("fact-while-zero", narrow, 3)
+                  resize(narrow); try check("same-after-zero", narrow, 3)
+                  let wide = CGSize(width: 1200.25, height: 1100.125)
+                  resize(wide); try check("fractional-wide", wide, 4)
+                  resize(narrow); try check("return-narrow", narrow, 5)
+                  resize(first); try check("return-first", first, 6)
+                  print("CALL_GEOMETRY_REQUEST_SEQUENCE \(Value.list(requests).text)")
+              }
+          }
+          SWIFT
+          function verify() {
+            local label="$1"
+            for package in CallVideoLayer GroupCallScreenUI; do
+              local result=0
+              echo "=== $label $package NATIVE TESTS ==="
+              (swift test --package-path "packages/$package" --scratch-path "$PWD/.build/call-family" --manifest-cache none --disable-build-manifest-caching --jobs 3 2>&1 | tee "/tmp/$label-$package.log") || result=1
+              echo "$result" > "/tmp/$label-$package.exit"
+            done
+          }
+          git restore --source="$BASE" -- "${FILES[@]}"
+          git diff --exit-code "$BASE" -- "${FILES[@]}"
+          verify stock
+          git restore --source="$CANDIDATE" -- "${FILES[@]}"
+          git diff --exit-code "$CANDIDATE" -- "${FILES[@]}"
+          verify candidate
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          def passed(label,package):
+              s=Path(f'/tmp/{label}-{package}.log').read_text(errors='replace')
+              cases=re.findall(r"Test Case '([^']+)' passed",s)
+              assert Path(f'/tmp/{label}-{package}.exit').read_text().strip()=='0',(label,package)
+              assert cases and len(cases)==len(set(cases)),(label,package,len(cases),len(set(cases)))
+              print('NATIVE_PACKAGE_COUNTS',label,package,len(cases))
+              return set(cases)
+          before,after=passed('stock','CallVideoLayer'),passed('candidate','CallVideoLayer')
+          assert not before-after and after-before=={'CallVideoGeometryTests.testGroupCallWindowOffsetsSnapToBackingScaleGrid'},(before-after,after-before)
+          before,after=passed('stock','GroupCallScreenUI'),passed('candidate','GroupCallScreenUI')
+          assert before-after=={'GroupCallPortablePolicyTests.testWindowFramePolicySnapsToBackingScaleGrid'},(before-after,after-before)
+          assert after-before=={'GroupCallScreenAppActionsTests.testGroupCallWindowUsesFullDisplayAndRelativePixelGrid'},(before-after,after-before)
+          print('The original centering assertions moved to CallVideoCore, expanded to seven offset cases and an absolute-rounding control; actual portable group-window entry test passed. Every other native case retained.')
+          for label in ('stock','candidate'):
+              log=Path(f'/tmp/{label}-GroupCallScreenUI.log').read_text(errors='replace')
+              assert "Test Case 'GroupCallWindowGeometrySequenceTests.testNativePageGeometryDoesNotAddVideoRequests' passed" in log, label
+              traces=re.findall(r'(?m)^CALL_GEOMETRY_TRACE .*$',log)
+              sequence=re.findall(r'(?m)^CALL_GEOMETRY_REQUEST_SEQUENCE .*$',log)
+              assert len(traces)==10 and len(sequence)==1,(label,len(traces),len(sequence))
+              Path(f'/tmp/{label}-atomic-trace').write_text('\n'.join(traces+sequence)+'\n')
+          assert Path('/tmp/stock-atomic-trace').read_text()==Path('/tmp/candidate-atomic-trace').read_text(), 'Exact ordered native page geometry/tile/request comparison differs'
+          print('NATIVE_ATOMIC_GEOMETRY: all ten checkpoints, seven complete ordered video request payloads and tile data match exactly')
+          PY
+      - name: Official group call document tests before and after
+        shell: bash
+        env:
+          TELEGRAM_RUST_STANDALONE: '1'
+        run: |
+          set -euxo pipefail
+          BASE=770ed2f274ea9d01d09364357c38d05daed7e46a
+          CANDIDATE=7e4d70b98aad558d798260b8dcc8726f9f5d062d
+          mapfile -t FILES < <(git diff --name-only "$BASE" "$CANDIDATE")
+          test ! -e packages/GroupCallScreenUI/Tests/GroupCallScreenUITests/GroupCallWindowGeometrySequenceTests.swift
+          function documents() {
+            local label="$1" rc=0
+            (tools/loom/loom test calls.groupcall --repo . 2>&1 | tee "/tmp/$label-group-document.log") || rc=$?
+            echo "$rc" > "/tmp/$label-document.exit"
+          }
+          git restore --source="$BASE" -- "${FILES[@]}"
+          git diff --exit-code "$BASE" -- "${FILES[@]}"
+          documents stock
+          git restore --source="$CANDIDATE" -- "${FILES[@]}"
+          git diff --exit-code "$CANDIDATE" -- "${FILES[@]}"
+          documents candidate
+          python3 - <<'PYDOC'
+          import re
+          from pathlib import Path
+          expected={
+              'call reaction flights use the first frame and builtin bursts return to it: expectation failed: reactionInFlight("6") is false',
+              'the conference key card is as wide as the legacy NSAttributedString size of its title: expectation failed: conferenceKeyWidth(["isConference": true, "showConferenceKey": true, "isStream": false, "isFullScreen": false]) == 287: conferenceKeyWidth(["isConference": true, "showConferenceKey": true, "isStream": false, "isFullScreen": false]) is 292, expected 287',
+          }
+          def results(label,total):
+              s=Path(f'/tmp/{label}-group-document.log').read_text(errors='replace')
+              summary=re.findall(r'(?m)^(\d+) passed, (\d+) failed$',s)
+              assert len(summary)==1,(label,summary)
+              good,bad=map(int,summary[0]);assert good+bad==total,(label,good,bad,total)
+              diag=re.findall(r'(?m)^.*?/calls\.groupcall\.test\.loom:\d+ (.*)$',s)
+              failures=[d for d in diag if ': no answer given for `' not in d]
+              assert len(failures)==bad,(label,failures,bad)
+              assert Path(f'/tmp/{label}-document.exit').read_text().strip()==('1' if bad else '0')
+              print('DOCUMENT_COUNTS',label,good,'passed',bad,'failed')
+              for fail in failures: print('DOCUMENT_FAILURE',label,fail)
+              return set(failures)
+          before=results('stock',183);after=results('candidate',185)
+          assert before==after and before<=expected,(before,after)
+          print('DOCUMENT_DIFFERENTIAL: both new geometry tests passed; identical known baseline failures, if any')
+          PYDOC
+      - name: Full Linux sample app and page inspection before and after
+        shell: bash
+        run: |
+          set -euxo pipefail
+          BASE=770ed2f274ea9d01d09364357c38d05daed7e46a
+          CANDIDATE=7e4d70b98aad558d798260b8dcc8726f9f5d062d
+          git submodule update --init -- submodules/tlottie submodules/tinyasr submodules/libprisma
+          mapfile -t FILES < <(git diff --name-only "$BASE" "$CANDIDATE")
+          function verify_app() {
+            local label="$1"
+            local rc=0
+            echo "=== $label OFFICIAL APP BUILD ==="
+            (python3 -B packages/TelegramHost/build.py --engine "$TELEGRAM_ENGINE" --jobs 3 --sample-account 2>&1 | tee "/tmp/$label-app.log") || rc=$?
+            echo "$rc" > "/tmp/$label-app.exit"
+            if test "$rc" != 0; then return; fi
+            local program=packages/TelegramHost/.build/out/Products/Debug-linux-x86_64/Telegram
+            test -x "$program"
+            readelf -h "$program"
+            mapfile -t PAGES < <(python3 -B - "$program" <<'PY'
+          import importlib.util
+          from pathlib import Path
+          import sys
+          path=Path("packages/TelegramHost/pages.py").resolve()
+          spec=importlib.util.spec_from_file_location('pages',path)
+          mod=importlib.util.module_from_spec(spec)
+          sys.modules[spec.name]=mod
+          spec.loader.exec_module(mod)
+          pages,conflicts=mod.registry(Path(sys.argv[1]).resolve().parent)
+          groups={'calls.groupcall','calls.groupsettings','calls.rtmpstart','calls.groupcall.statusbar','calls.groupcall.notices'}
+          for name in sorted(set(pages)&groups): print(name)
+          PY
+            )
+            printf 'REGISTERED GROUP CALL PAGES %s\n' "${PAGES[*]}"
+            printf '%s\n' "${PAGES[@]}" > "/tmp/$label-page-ids"
+            if ! grep -Fxq calls.groupcall "/tmp/$label-page-ids"; then echo 1 > "/tmp/$label-pages.exit"; return; fi
+            rc=0
+            python3 -B packages/TelegramHost/pages.py --program "$program" --only "${PAGES[@]}" --click --fail-on-crash-or-hang --jobs 1 --output "/tmp/$label-pages.tsv" || rc=$?
+            echo "$rc" > "/tmp/$label-pages.exit"
+            if test -s "/tmp/$label-pages.tsv"; then cat "/tmp/$label-pages.tsv"; fi
+          }
+          git restore --source="$BASE" -- "${FILES[@]}"
+          git diff --exit-code "$BASE" -- "${FILES[@]}"
+          verify_app stock
+          git restore --source="$CANDIDATE" -- "${FILES[@]}"
+          git diff --exit-code "$CANDIDATE" -- "${FILES[@]}"
+          verify_app candidate
+          for label in stock candidate; do
+            test "$(cat "/tmp/$label-app.exit")" = 0
+            test "$(cat "/tmp/$label-pages.exit")" = 0
+            test -s "/tmp/$label-pages.tsv"
+          done
+          cmp /tmp/stock-page-ids /tmp/candidate-page-ids
+          diff -u /tmp/stock-pages.tsv /tmp/candidate-pages.tsv || true
+          echo 'Both official Linux sample builds and page runs completed; inspect actual page answers and differences, not just exit status.'
