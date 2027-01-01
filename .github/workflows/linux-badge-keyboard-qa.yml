@@ -1,0 +1,231 @@
+name: Linux launcher and keyboard full application QA
+on:
+  push:
+    branches: [ci/linux-badge-keyboard-9524]
+    paths: ['.github/workflows/linux-badge-keyboard-qa.yml']
+permissions:
+  contents: read
+concurrency:
+  group: linux-badge-keyboard-qa
+  cancel-in-progress: false
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: swift:6.4.4-noble@sha256:bebbd782deedca01bba833c13bc9c59fdedfe021d6ef297d257e2ea316998a64
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: 'false'
+      CARGO_BUILD_JOBS: '3'
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install Linux build tools
+        shell: bash
+        run: |
+          set -euxo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends git python3 curl ca-certificates build-essential pkg-config libasound2-dev libssl-dev clang-18 lld-18 llvm-18 cmake ninja-build zstd unzip meson nasm gperf make patch perl libpulse-dev libpipewire-0.3-dev libglib2.0-dev libgbm-dev libdrm-dev libegl-dev libgl-dev zlib1g-dev libx11-dev libxcomposite-dev libxdamage-dev libxext-dev libxfixes-dev libxrandr-dev libxtst-dev libfontconfig-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libwebkit2gtk-4.1-dev xvfb xauth xdotool x11-xkb-utils x11-utils openbox xcompmgr plank dbus-x11 python3-gi mesa-vulkan-drivers fonts-dejavu-core imagemagick xkb-data gsettings-desktop-schemas
+          apt-get clean
+          curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-unknown-linux-gnu/rustup-init
+          echo '20a06e644b0d9bd2fbdbfd52d42540bdde820ea7df86e92e533c073da0cdd43c  /tmp/rustup-init' | sha256sum -c
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.0
+          rm /tmp/rustup-init
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Verify exact source and public pinned dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git config --global --add safe.directory "$PWD"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          BASE=aa3c572799d75764a43589ba50ced681f13c0c49
+          CANDIDATE=2d584d9070d68d4c1a0301a0f162d9ba4f974ee1
+          test "$(git rev-parse "$CANDIDATE^")" = "$BASE"
+          test "$(git rev-parse "$CANDIDATE^{tree}")" = '896f1d39538ec1e40024f75c94cf6cc2bd6925c9'
+          git diff --check "$BASE" "$CANDIDATE"
+          test "$(git diff --name-only "$BASE" "$CANDIDATE" | wc -l)" = 22
+          git submodule update --init -- packages/Loom tools/agent-harness submodules/tg_owt submodules/tgcalls submodules/tlottie submodules/tinyasr submodules/libprisma
+          git submodule update --init --recursive -- third-party/widget-sandbox
+          test "$(git -C packages/Loom rev-parse HEAD)" = 'c6934f6b14f3e3711f975a76b637554e4ca335e3'
+          git -C packages/Loom merge-base --is-ancestor 4e14b47be07a5f3af0f9c2fbcf43830125382ede HEAD
+          git clone --filter=blob:none --single-branch --branch loom-macos-pin https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          git -C submodules/telegram-ios checkout --detach d5a326079a3a64df6dc82495d5d7dfd6c0441492
+          git -C submodules/telegram-ios submodule update --init -- third-party/mtproto-engine third-party/td/td
+          swift --version
+          rustc --version
+          df -h .
+      - name: Validate read-only observer fixture and XKB helper
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd .github/qa-linux-badge
+          mkdir -p home runtime
+          chmod 700 runtime
+          bash observer-fixture.sh
+          cc -Wall -Wextra -Werror xkb-group.c -lX11 -o xkb-group
+          xvfb-run -a -s '-screen 0 1280x900x24 -noreset' bash -ec 'setxkbmap -layout us,ru,de; test "$(./xkb-group 1)" = 1; test "$(./xkb-group get)" = 1; test "$(./xkb-group 2)" = 2'
+      - name: Compare stock and candidate lints
+        shell: bash
+        run: |
+          set -euxo pipefail
+          BASE=aa3c572799d75764a43589ba50ced681f13c0c49
+          CANDIDATE=2d584d9070d68d4c1a0301a0f162d9ba4f974ee1
+          mapfile -t FILES < <(git diff --name-only "$BASE" "$CANDIDATE")
+          mkdir -p /tmp/badge-proof
+          for label in stock candidate; do
+            ref="$BASE"; test "$label" != candidate || ref="$CANDIDATE"
+            git restore --source="$ref" --staged --worktree -- "${FILES[@]}"
+            git diff --cached --exit-code "$ref" -- "${FILES[@]}"
+            for lint in lint-deps lint-swift-size lint-portable; do
+              rc=0
+              python3 -B "tools/$lint" --ci > "/tmp/badge-proof/$label-$lint.log" 2>&1 || rc=$?
+              cat "/tmp/badge-proof/$label-$lint.log"
+              echo "$rc" > "/tmp/badge-proof/$label-$lint.exit"
+            done
+          done
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          d=Path('/tmp/badge-proof')
+          for lint in ['lint-deps','lint-portable']:
+              s=[(d/f'{label}-{lint}.log').read_text() for label in ['stock','candidate']]
+              s=[re.sub(r'(?m)^(lint-deps: \d+ packages, \d+ targets, \d+ cross-package edges in )\d+(?:\.\d+)? s$',r'\1<elapsed> s',x) for x in s]
+              assert s[0]==s[1],(lint,s)
+              assert (d/f'stock-{lint}.exit').read_text()==(d/f'candidate-{lint}.exit').read_text()
+          totals=[]
+          for label in ['stock','candidate']:
+              assert (d/f'{label}-lint-swift-size.exit').read_text().strip()=='0'
+              totals.append(int(re.search(r'Swift lines: (\d+)',(d/f'{label}-lint-swift-size.log').read_text())[1]))
+          assert totals[0]-totals[1]==446,totals
+          print('SWIFT LINE COUNTS',totals)
+          PY
+      - name: Stage and build engine and call library
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -B tools/engine/stage.py --jobs 3 "$PWD/.engine"
+          test -s "$PWD/.engine/cache/api.stamp"
+          echo "TELEGRAM_ENGINE=$PWD/.engine" >> "$GITHUB_ENV"
+          (cd .engine && cargo build --release --manifest-path native/Cargo.toml)
+          python3 -B core-xprojects/calls/calls.py core-xprojects/calls/build --jobs 3
+          CALL_LIB="$PWD/core-xprojects/calls/build/x64/lib"
+          test -f "$CALL_LIB/libcall_engine.so"
+          echo "CLIENT_CALLS_LIBRARY=$CALL_LIB" >> "$GITHUB_ENV"
+          echo "VOICE_OPUS_LIBRARY=$(dirname "$CALL_LIB")" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$CALL_LIB:$PWD/.engine/native/target/release:$PWD/rust/app/build" >> "$GITHUB_ENV"
+      - name: Native platform tests and full Linux app on real X11 and D-Bus
+        shell: bash
+        env:
+          TELEGRAM_RUST_STANDALONE: '1'
+        run: |
+          set -euxo pipefail
+          BASE=aa3c572799d75764a43589ba50ced681f13c0c49
+          CANDIDATE=2d584d9070d68d4c1a0301a0f162d9ba4f974ee1
+          mapfile -t FILES < <(git diff --name-only "$BASE" "$CANDIDATE")
+          MAIN=packages/TelegramHost/Sources/TelegramDesktop/main.swift
+          # Identical private QA-only read observer on the installed Platform input,
+          # not a fake event or badge setter. Neither this instrumentation nor the
+          # QA workflow will be in the requested change.
+          cp "$MAIN" /tmp/original-main.swift
+          trap 'cp /tmp/original-main.swift "$MAIN"' EXIT
+          python3 - "$MAIN" <<'PY'
+          import sys
+          from pathlib import Path
+          p=Path(sys.argv[1]); s=p.read_text()
+          needle='    LinuxPlatform.install(searchProvider: (busName: StartSearch.busName, objectPath: StartSearch.objectPath))'
+          insert=needle+'''
+              func qaKeyboard() {
+                  let input = Platform.current.input
+                  report("QA_KEYBOARD all=\\(input.keyboardLanguages.joined(separator: ",")) selected=\\(input.keyboardLanguage ?? "nil")")
+              }
+              qaKeyboard()
+              _ = NotificationCenter.default.addObserver(forName: Platform.current.input.keyboardSelectionDidChange, object: nil, queue: .main) { _ in
+                  qaKeyboard()
+              }
+          '''
+          assert s.count(needle)==1
+          p.write_text(s.replace(needle,insert))
+          PY
+          result=0
+          for label in stock candidate; do
+            ref="$BASE"; test "$label" != candidate || ref="$CANDIDATE"
+            git restore --source="$ref" --staged --worktree -- "${FILES[@]}"
+            git diff --cached --exit-code "$ref" -- "${FILES[@]}"
+            git diff --exit-code "$ref" -- "${FILES[@]}"
+            bash rust/app/build.sh
+            rc=0
+            (swift test --package-path packages/PlatformServices --scratch-path "$PWD/.build/platform-badge" --manifest-cache none --disable-build-manifest-caching --jobs 3 2>&1 | tee "/tmp/badge-proof/$label-platform-tests.log") || rc=$?
+            echo "$rc" > "/tmp/badge-proof/$label-platform-tests.exit"
+            rc=0
+            (python3 -B packages/TelegramHost/build.py --engine "$TELEGRAM_ENGINE" --jobs 3 --sample-account 2>&1 | tee "/tmp/badge-proof/$label-app-build.log") || rc=$?
+            echo "$rc" > "/tmp/badge-proof/$label-app-build.exit"
+            if test "$rc" != 0; then result=1; continue; fi
+            PROGRAM="$PWD/packages/TelegramHost/.build/out/Products/Debug-linux-x86_64/Telegram"
+            test -x "$PROGRAM"
+            readelf -h "$PROGRAM"
+            mkdir -p "/tmp/badge-proof/$label"
+            rc=0
+            xvfb-run -a -s '-screen 0 1280x900x24 -noreset' dbus-run-session -- bash .github/qa-linux-badge/live-app.sh "$PROGRAM" "/tmp/badge-proof/$label" "$PWD/.github/qa-linux-badge" || rc=$?
+            echo "$rc" > "/tmp/badge-proof/$label-live.exit"
+            if test "$rc" != 0; then result=1; fi
+          done
+          cp /tmp/original-main.swift "$MAIN"
+          git diff --exit-code "$CANDIDATE" -- "${FILES[@]}"
+          test "$result" = 0
+      - name: Rust launcher and keyboard tests at the actual Loom pin
+        if: always()
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd packages/Loom/Devkit/gpui
+          cargo test --release --locked --features capture --lib desktop::launcher::tests 2>&1 | tee /tmp/badge-proof/rust-launcher-tests.log
+          cargo test --release --locked --features capture --lib desktop::keyboard::tests 2>&1 | tee /tmp/badge-proof/rust-keyboard-tests.log
+      - name: Compare surviving native test results
+        if: always()
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          d=Path('/tmp/badge-proof')
+          names=[]
+          for label in ['stock','candidate']:
+              data=(d/f'{label}-platform-tests.log').read_text(errors='replace')
+              passed=set(re.findall(r"Test Case '([^']+)' passed",data))
+              failed=set(re.findall(r"Test Case '([^']+)' failed",data))
+              skipped=set(re.findall(r"Test Case '([^']+)' skipped",data))
+              assert passed,(label,'no native test outcomes')
+              print('NATIVE_PLATFORM_TESTS',label,len(passed),'passed',len(failed),'failed',len(skipped),'skipped')
+              names.append((passed,failed,skipped))
+          before,after=names
+          removed=set().union(*before)-set().union(*after)
+          print('REMOVED_SWIFT_TESTS',sorted(removed))
+          assert len(removed)==16,removed
+          assert all('LinuxKeyboardLanguagesTests.' in x or 'LinuxApplicationTests.testLauncher' in x or 'WindowsApplicationTests.' in x for x in removed),removed
+          assert not set().union(*after)-set().union(*before)
+          assert not (after[1]-before[1]),after[1]-before[1]
+          assert not (after[2]-before[2]),after[2]-before[2]
+          for label in ['stock','candidate']:
+              assert (d/f'{label}-app-build.exit').read_text().strip()=='0'
+              assert (d/f'{label}-live.exit').read_text().strip()=='0'
+          PY
+      - name: Preserve synthetic sample screenshots and raw evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-launcher-keyboard-proof
+          path: |
+            /tmp/badge-proof/*-*.log
+            /tmp/badge-proof/*-*.exit
+            /tmp/badge-proof/*/*.png
+            /tmp/badge-proof/*/*.jsonl
+            /tmp/badge-proof/*/app.log
+            /tmp/badge-proof/*/plank.log
+            /tmp/badge-proof/*/plank-windows.txt
+            /tmp/badge-proof/*/xkb-*.txt
+          retention-days: 7
+          if-no-files-found: warn
